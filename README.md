@@ -18,9 +18,22 @@ Windows 本地采购工作台：从 IC交易网搜索供应商，通过已登录
 
 当前提供的配对配置为**只读验收模式**，真实询价、回复和名片发送均被拦截。主机软件、虚拟机配置和虚拟磁盘放在 D 盘；虚拟机内的工作目录为 `D:\TianxinRuntime`。离线测试通过不代表真实 QQ 或 Windows 来宾安装已验收。
 
+## 单机便携版（交付客户）
+
+客户电脑只需已登录的桌面 QQ、系统自带 Edge、IC交易网账号和 DeepSeek 密钥，无需安装 Python 或任何依赖。在开发电脑生成：
+
+```powershell
+.\.venv\Scripts\python.exe -B tools\build_portable.py          # 联网下载一次 Python 运行包和锁定依赖
+.\.venv\Scripts\python.exe -B tools\build_portable.py --wheels <离线依赖目录>
+```
+
+输出在 `dist\`：一个文件夹和同名 zip（约 80MB）。客户解压到任意可写位置（不限 D 盘），双击 `启动询价系统.bat`。首次启动自动生成 `settings.toml` 与 `.env`，DeepSeek 密钥在「设置」页填写后立即生效。所有数据留在该文件夹的 `data\` 内，升级时复制旧文件夹的 `data`、`settings.toml`、`.env` 和名片图片。
+
+便携包只含单机所需的 `inquiry/`、`ui/`、`main.py` 及 `lanhost` 的配置读写模块，不含双机/虚拟机部署、远程维护、测试、文档、密钥或数据库。打包后会在包内自检依赖导入和 Playwright 驱动。根目录的 `portable.json` 标记便携版，只有带此标记时才放开 D 盘限制；开发环境和双机部署仍按 D 盘规则运行。
+
 ## 安装与存储
 
-项目必须放在 **D 盘**。需要 Windows、Python 3.12、Edge、桌面 QQ，以及 IC交易网和 DeepSeek 的有效配置。在项目目录的 PowerShell 中执行：
+项目必须放在 **D 盘**（单机便携版除外）。需要 Windows、Python 3.12、Edge、桌面 QQ，以及 IC交易网和 DeepSeek 的有效配置。在项目目录的 PowerShell 中执行：
 
 ```powershell
 $env:TEMP = Join-Path $PWD '.cache\tmp'
@@ -36,7 +49,7 @@ Copy-Item settings.example.toml settings.toml
 Copy-Item .env.example .env
 ```
 
-在 `.env` 填入模型密钥，在 `settings.toml` 设置参数。**已有配置请保留，不要覆盖。** 双击 `启动天芯询价.bat` 打开系统。
+在 `.env` 填入模型密钥（也可以启动后在「设置」页填写），在 `settings.toml` 设置参数；两个文件缺失时首次启动会按示例自动生成。**已有配置请保留，不要覆盖。** 双击 `启动天芯询价.bat` 打开系统。
 
 临时文件及缓存位于 `.cache/`；数据库、日志、报告、下载、两个专用 Edge 配置均位于 `data/`。源码仓库不包含真实配置、密钥、名片、客户聊天记录或浏览器登录数据。备份正在使用的数据库请使用 SQLite backup。
 

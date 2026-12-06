@@ -390,6 +390,7 @@ class ServiceTests(IsolatedTest):
              patch.object(service, "bind_server", side_effect=bind) as binder, \
              patch("sys.argv", ["ui/server.py", "--no-browser"]), \
              patch("ctypes.windll.kernel32.SetConsoleTitleW"), patch.object(server, "open_window") as window, \
+             patch("inquiry.settings.ensure_user_files"), patch("inquiry.settings.reload_env"), \
              contextlib.redirect_stdout(io.StringIO()):
             server.main()
         binder.assert_called_once()

@@ -5,7 +5,8 @@ import re
 
 from openai import OpenAI
 
-from .settings import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, SETTINGS
+from . import settings
+from .settings import SETTINGS
 
 MODEL = SETTINGS.get("llm", {}).get("model", "deepseek-flash")
 
@@ -46,9 +47,10 @@ SYSTEM_PROMPT += """
 
 
 def _client() -> OpenAI:
-    if not DEEPSEEK_API_KEY:
-        raise RuntimeError("没有读到 DEEPSEEK_API_KEY，请检查 .env")
-    return OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL, timeout=45, max_retries=0)
+    # 读取模块属性而非导入时的副本，界面保存新密钥后立即生效。
+    if not settings.DEEPSEEK_API_KEY:
+        raise RuntimeError("没有配置 DeepSeek 密钥，请在界面「设置」中填写")
+    return OpenAI(api_key=settings.DEEPSEEK_API_KEY, base_url=settings.DEEPSEEK_BASE_URL, timeout=45, max_retries=0)
 
 
 def parse_reply(part_no: str, qty: int, inquiry_text: str, replies: list[str], model=None) -> dict:

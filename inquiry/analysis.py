@@ -2,10 +2,8 @@
 import json
 import threading
 import time
-import tomllib
 
-from . import db, incidents, llm, workbench
-from .settings import ROOT
+from . import db, incidents, llm, settings, workbench
 
 _thread = None
 _lock = threading.Lock()
@@ -21,11 +19,13 @@ def process_one():
         # 时间租约允许进程意外退出后恢复，不让两个解析线程处理同一条。
         c.execute("UPDATE analysis_job SET next_at=? WHERE supplier_id=?", (time.time() + 180, job["supplier_id"]))
     sid = job["supplier_id"]
-    record = workbench.conversation(sid)
-    replies = db.messages(sid, "in")
-    outgoing = db.messages(sid, "out")
     try:
-        cfg = tomllib.loads((ROOT / "settings.toml").read_text(encoding="utf-8"))
+        # 供应商记录读取失败也计入重试次数，避免同一任务每 3 分钟无限重试。
+        record = workbench.conversation(sid)
+        replies = db.messages(sid, "in")
+        outgoing = db.messages(sid, "out")
+        # 缺少 settings.toml 时按内置默认值解析，不能让解析任务因文件不存在而静默失败。
+        cfg = settings.load_settings()
         try:
             q = llm.parse_reply(record["part_no"], record["qty"], outgoing[0] if outgoing else "", replies,
                                 model=cfg.get("llm", {}).get("model"))

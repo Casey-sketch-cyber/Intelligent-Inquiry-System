@@ -377,7 +377,7 @@ function updateNewPageState() {
   const item = (ok, text, hint) => `<div class="row"><span style="color:${ok ? "#22c55e" : "#ef4444"}">${icon(ok ? "check" : "x")}</span><div><div>${text}</div>${!ok && hint ? `<div class="small muted">${hint}</div>` : ""}</div></div>`;
   list.innerHTML = item(e.qq.ok, "QQ 已登录、主窗口已打开", "请先登录 QQ 并打开主窗口")
     + item(e.browser.ok, "IC交易网", e.browser.code === "closed" ? "专用浏览器没开，开始询价时会自动打开；第一次需要扫码登录" : e.browser.code==='verification' ? "第二台需要人工完成网站校验" : "请在第二台的专用浏览器里扫码登录")
-    + item(e.deepseek.ok, "DeepSeek 已配置", "请在项目文件夹的 .env 里填写 DEEPSEEK_API_KEY")
+    + item(e.deepseek.ok, "DeepSeek 已配置", "请在「设置」页填写 DeepSeek 密钥")
     + item(ov.runtime?.dedicated_worker || !ov.run.running, ov.runtime?.dedicated_worker ? "任务由第二台依次自动执行" : "没有其他询价在运行", "请等当前运行结束，或先安全停止")
     + (e.browser.code==='verification' ? '<div class="notice">第二台的网站需要人工完成验证码。提交后会保留任务并等待，不会反复搜索。</div>' : '');
   btn.disabled = S.submitting || (!ov.runtime?.dedicated_worker && ov.run.running) || (!S.dryRun && (!e.qq.ok || !ov.runtime?.allow_send));
@@ -680,10 +680,14 @@ async function renderSettings() {
         <div class="card-b" style="display:grid;gap:14px">${sw("desktop.foreground_assist")}<p class="small muted">默认后台模式只使用 QQ 提供的无障碍接口。首次唤起新会话、图片或不支持后台的控件需要前台协助；开启后仍不会抢回焦点。其他软件可正常使用，待处理步骤保留。</p>${sw("filter.require_enough_stock")}${sw("filter.only_today")}${num("filter.max_pages")}${num("filter.search_cache_hours")}</div>
       </div>
       <div class="card">
-        <div class="card-h"><h3>DeepSeek 解析</h3><span class="small muted">密钥写在项目文件夹的 .env 文件里</span></div>
+        <div class="card-h"><h3>DeepSeek 解析</h3><span class="small muted" id="dsStatus" role="status"></span></div>
         <div class="card-b" style="display:grid;gap:14px">
+          <div class="field"><label for="dsKey">API 密钥</label>
+            <input class="input mono" id="dsKey" type="password" autocomplete="off" maxlength="512" placeholder="sk-…">
+            <div class="help">密钥只保存在本机程序目录的 .env 文件中，保存后立即生效。</div></div>
+          <div class="field"><label for="dsBase">接口地址</label><input class="input mono" id="dsBase" maxlength="512"></div>
           <div class="field"><label>${FIELD_META["llm.model"][0]}</label><input class="input mono" data-k="llm.model" value="${esc(get("llm.model") || "")}"></div>
-          <div><button class="btn btn-sm" id="btnDs">${icon("link", 15)}测试连接</button></div>
+          <div class="row"><button class="btn btn-sm" id="btnDsSave">${icon("check", 15)}保存密钥</button><button class="btn btn-sm" id="btnDs">${icon("link", 15)}测试连接</button></div>
         </div>
       </div>
       ${location.pathname === "/workbench" ? `
@@ -710,6 +714,7 @@ async function renderSettings() {
   $("#btnReset").onclick = renderSettings;
   $("#btnSave").onclick = saveSettings;
   bindWebsiteWebhook();
+  bindDeepseekKey();
   $("#cardFile").onchange = async (e) => {
     const f = e.target.files[0];
     if (!f) return;
@@ -718,6 +723,32 @@ async function renderSettings() {
     try { await api("/api/card", { method: "POST", body: fd }); toast("名片已更换"); renderSettings(); refreshOverview(); } catch (err) { toast(err.message, "bad"); }
   };
   bindCommon();
+}
+
+async function bindDeepseekKey() {
+  const key = $("#dsKey");
+  if (!key) return;
+  const base = $("#dsBase");
+  const status = $("#dsStatus");
+  const save = $("#btnDsSave");
+  const show = (r) => {
+    status.textContent = r.configured ? `已配置${r.tail ? `（…${r.tail}）` : ""}` : "未配置密钥";
+    base.value = r.base_url || "";
+    key.placeholder = r.configured ? "已保存，如需更换请输入新密钥" : "sk-…";
+  };
+  try { show(await api("/api/deepseek/settings")); } catch (e) { status.textContent = "密钥设置暂不可用"; save.disabled = true; return; }
+  save.onclick = async () => {
+    const body = { base_url: base.value.trim() };
+    if (key.value.trim()) body.api_key = key.value.trim();
+    save.disabled = true;
+    try {
+      show(await api("/api/deepseek/settings", { method: "PUT", json: body }));
+      key.value = "";
+      toast("DeepSeek 设置已保存");
+      refreshOverview();
+    } catch (e) { toast(e.message, "bad"); }
+    save.disabled = false;
+  };
 }
 
 async function bindWebsiteWebhook() {
