@@ -55,7 +55,8 @@ def verify_selfcheck_status(browser, base, output):
         expect(notice).to_have_text("等待 QQ 控件自检")
         overview["selfcheck"] = {
             "ok": False, "missing": ["editor", "send_button"], "qq_version": "9.9.1.0",
-            "edge_version": "140.0.0.0", "text": "QQ 控件未就绪", "checked_at": 1_795_000_000,
+            "edge_version": "140.0.0.0", "text": "QQ 控件未就绪", "pane_checked": True,
+            "checked_at": 1_795_000_000,
         }
         page.evaluate("refreshOverview()")
         expect(notice).to_contain_text("QQ 版本 9.9.1.0 · Edge 版本 140.0.0.0")
@@ -82,6 +83,20 @@ def verify_selfcheck_status(browser, base, output):
         page.evaluate("refreshOverview()")
         expect(notice).to_contain_text("QQ 自检通过")
         expect(page.locator("#btnStart")).to_be_enabled()
+        expect(notice).not_to_contain_text("会话窗格未检查")
+        overview["selfcheck"]["pane_checked"] = False
+        page.evaluate("refreshOverview()")
+        expect(notice).to_contain_text("会话窗格未检查")
+        expect(page.locator("#btnStart")).to_be_enabled()
+        overview["selfcheck"]["text"] = "QQ 自检通过，会话窗格未检查"
+        page.evaluate("refreshOverview()")
+        assert notice.inner_text().count("会话窗格未检查") == 1
+        overview["selfcheck"] = {"ok": False, "missing": ["conversation_list"], "text": "QQ 控件未就绪",
+                                 "pane_checked": False}
+        page.evaluate("refreshOverview()")
+        expect(notice).to_contain_text("缺少 会话列表")
+        expect(notice).not_to_contain_text("会话窗格未检查")
+        expect(page.locator("#btnStart")).to_be_disabled()
         assert not submission and not errors, (submission, errors)
     finally:
         page.close()

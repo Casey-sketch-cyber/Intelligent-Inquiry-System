@@ -562,8 +562,10 @@ class Runner:
             raise icnet.QQLaunchFailed("QQ 没有打开新的会话（对方可能不支持临时会话，或 QQ 弹出了其他窗口）")
         return name
 
-    def inquire(self, t: Task, row: dict) -> bool:
+    def inquire(self, t: Task, row: dict) -> bool | None:
         """给一家供应商发询价（文字 + 名片）。成功返回 True。"""
+        from . import isolation, selfcheck
+
         uin = row.get("qqs", [{}])[0].get("uin") if row.get("qqs") else None
         if uin:
             with db.connect() as c:
@@ -593,6 +595,8 @@ class Runner:
             name = self.open_chat(t, row)
             qq.wait_layout_stable(self.win)
             qq.verify_supplier(self.win, company, name)
+            if isolation.ENABLED and isolation.MODE == "worker":
+                selfcheck.require_open_pane(win=self.win)
             before_messages = qq.read_messages(self.win)
             before_ids = {m.get("id") for m in before_messages if m.get("id")}
             same = [m for m in before_messages if m["self"] and normalized(m["text"]) == normalized(t.text)]
@@ -619,7 +623,7 @@ class Runner:
         except icnet.NotLoggedIn as e:
             db.update_supplier(sid, status="waiting_search", error=str(e))
             raise
-        except qq.DesktopDeferred as e:
+        except (qq.DesktopDeferred, selfcheck.SelfcheckDeferred) as e:
             prior = db.supplier(sid)
             db.update_supplier(sid, status="waiting_desktop", chat_name=name or prior.get("chat_name"), error=str(e)[:300])
             if prior.get("error") != str(e)[:300]:

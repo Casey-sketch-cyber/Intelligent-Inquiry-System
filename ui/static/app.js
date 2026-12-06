@@ -104,7 +104,11 @@ function selfcheckDescription(check) {
   const status = check.text || (check.ok ? "QQ 控件自检通过" : "QQ 控件未就绪");
   const missing = (Array.isArray(check.missing) ? check.missing : []).map(key => SELF_CHECK_CONTROLS[key])
     .filter(name => typeof name === "string" && !status.includes(name));
-  return missing.length ? `${status} · 缺少 ${missing.join("、")}` : status;
+  const details = [status];
+  if (missing.length) details.push(`缺少 ${missing.join("、")}`);
+  const unchecked = "会话窗格未检查";
+  if (check.ok === true && check.pane_checked === false && !status.includes(unchecked)) details.push(unchecked);
+  return details.join(" · ");
 }
 
 // ---------- 外框：导航、状态 ----------

@@ -49,8 +49,9 @@ def process_one(win, pacing, cancelled=lambda: False):
     item = dict(row)
     oid, sid = item["id"], item["supplier_id"]
     invoked = False
+    dedicated = isolation.ENABLED and isolation.MODE == "worker"
     try:
-        if isolation.ENABLED and isolation.MODE == "worker":
+        if dedicated:
             selfcheck.require_ready(win=win)
         target = workbench.conversation(sid)
         if any(item[k] != target[k] for k in ("company", "chat_name", "qq_uin")):
@@ -58,6 +59,8 @@ def process_one(win, pacing, cancelled=lambda: False):
         if not qq.open_recent(win, item["chat_name"], cancelled=cancelled):
             raise qq.DesktopDeferred("QQ 暂不支持后台切换到该会话，请在 QQ 打开对应会话后重试")
         qq.verify_supplier(win, item["company"], item["chat_name"], cancelled=cancelled)
+        if dedicated:
+            selfcheck.require_open_pane(win=win)
         original = db.messages(sid, "out")
         if not original:
             raise SupplierIdentityError("找不到原询价，无法确认会话绑定")
