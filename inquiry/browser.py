@@ -1,4 +1,4 @@
-"""系统专用 Edge 浏览器：独立配置目录（在 D 盘），开远程调试端口，Playwright 通过 CDP 连接。
+"""系统专用 Edge 浏览器：独立配置目录（在程序的 data 目录下），开远程调试端口，Playwright 通过 CDP 连接。
 
 浏览器作为独立进程常驻，程序退出后登录状态和窗口都保留，下次直接连上。
 """
@@ -21,6 +21,26 @@ EDGE_CANDIDATES = [
 ]
 
 
+def find_edge() -> Path | None:
+    """依次查找注册表 App Paths、常见安装目录和当前用户目录中的 Edge。"""
+    candidates = []
+    try:
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe") as key:
+                    candidates.append(Path(os.path.expandvars(str(winreg.QueryValueEx(key, "")[0]).strip('"'))))
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    candidates += EDGE_CANDIDATES
+    for name in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        if os.environ.get(name):
+            candidates.append(Path(os.environ[name]) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+    return next((path for path in candidates if path.is_file()), None)
+
+
 def edge_args(profile: Path, cache_name: str) -> list[str]:
     """界面和搜索浏览器均使用 D 盘专用配置、下载、缓存、崩溃目录。"""
     profile = require_d_path(profile)
@@ -28,7 +48,13 @@ def edge_args(profile: Path, cache_name: str) -> list[str]:
     default = profile / "Default"
     default.mkdir(parents=True, exist_ok=True)
     prefs_file = default / "Preferences"
-    prefs = json.loads(prefs_file.read_text(encoding="utf-8")) if prefs_file.exists() else {}
+    try:
+        prefs = json.loads(prefs_file.read_text(encoding="utf-8")) if prefs_file.exists() else {}
+    except ValueError:
+        # Edge 异常退出可能留下不完整的配置文件，重写下载目录即可，其余由 Edge 自行恢复。
+        prefs = {}
+    if not isinstance(prefs, dict):
+        prefs = {}
     prefs.setdefault("download", {}).update(default_directory=str(DOWNLOAD_DIR), prompt_for_download=False,
                                               directory_upgrade=True)
     prefs.setdefault("savefile", {})["default_directory"] = str(DOWNLOAD_DIR)
@@ -51,9 +77,9 @@ def cdp_alive() -> bool:
 
 
 def launch_edge(url: str = "about:blank") -> None:
-    edge = next((p for p in EDGE_CANDIDATES if p.exists()), None)
+    edge = find_edge()
     if edge is None:
-        raise RuntimeError("没有找到 Edge 浏览器")
+        raise RuntimeError("没有找到 Edge 浏览器，请先安装或修复 Microsoft Edge")
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     subprocess.Popen([
         str(edge),
@@ -65,7 +91,7 @@ def launch_edge(url: str = "about:blank") -> None:
         if cdp_alive():
             return
         time.sleep(0.5)
-    raise RuntimeError("Edge 启动后连不上调试端口")
+    raise RuntimeError("Edge 启动后连不上调试端口；若公司电脑禁用了 Edge 远程调试策略，请联系网络管理员")
 
 
 def close_stale_tabs() -> None:

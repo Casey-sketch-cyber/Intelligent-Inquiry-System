@@ -3,7 +3,7 @@
 只监听 127.0.0.1，别的电脑访问不到。真正的询价由 main.py 在后台子进程里完成，界面只负责：
 展示状态/任务/报价、启动或安全停止询价、补收回复、生成报告、修改设置。
 
-用法：.venv\\Scripts\\python.exe ui\\server.py [--no-browser]
+用法：.venv\\Scripts\\python.exe ui\\server.py [--no-browser]（便携版由「启动询价系统.bat」调用 runtime\\python.exe）
 """
 import datetime
 import argparse
@@ -41,7 +41,8 @@ from ui import service  # noqa: E402
 APP_NAME = "天芯智能询价系统"
 PORT = service.DEFAULT_PORT
 INSTANCE_ID = uuid.uuid4().hex
-PY = ROOT / ".venv" / "Scripts" / "python.exe"
+# 后台子进程沿用当前解释器：开发环境是 .venv，便携版是程序目录内的 runtime。
+PY = Path(sys.executable)
 SETTINGS_FILE = ROOT / "settings.toml"
 LOG_DIR = DATA_DIR / "logs"
 REPORT_DIR = DATA_DIR / "reports"
@@ -50,6 +51,10 @@ LOCK_FILE = DATA_DIR / "runner.lock"
 RUN_OUT = LOG_DIR / "ui_run.out"
 
 app = Flask(__name__, static_folder=str(Path(__file__).parent / "static"), static_url_path="/static")
+# 名片等上传限制在 10MB，避免误传大文件占满磁盘。
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+LOCAL_HOSTS = {"127.0.0.1", "localhost"}
+CARD_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 RUN = {"proc": None, "kind": None, "label": None, "started": None}
 SPAWN_LOCK = threading.RLock()
 
@@ -193,6 +198,9 @@ def invalid_request(error):
 @app.before_request
 def protect_local_actions():
     from inquiry import isolation
+    # 只接受以本机地址访问，防止恶意网页通过 DNS 重绑定读取或操作本机服务。
+    if (request.host or "").rsplit(":", 1)[0].strip("[]").lower() not in LOCAL_HOSTS:
+        return jsonify(error="仅允许从本机访问"), 403
     if isolation.ENABLED and request.method in ("POST", "PUT"):
         sending = request.path.endswith("/reply") or request.path.endswith("/retry")
         sending |= request.path == "/api/run" and not (request.get_json(silent=True) or {}).get("dry_run")
@@ -232,15 +240,27 @@ def browser_status() -> dict:
 
 
 def env_status() -> dict:
-    from inquiry.settings import DEEPSEEK_API_KEY  # noqa: F401  （.env 只在启动时读一次）
-    key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-    card = (load_settings().get("inquiry", {}).get("card_image") or "").strip()
+    from inquiry import settings as settings_mod
+    key = settings_mod.DEEPSEEK_API_KEY
+    card = card_path()
     return {
         "qq": qq_status(),
         "browser": browser_status(),
         "deepseek": {"ok": bool(key), "text": "已配置" if key else "未配置密钥"},
-        "card": {"ok": bool(card) and (ROOT / card).exists(), "text": "已设置" if card and (ROOT / card).exists() else "未设置"},
+        "card": {"ok": card is not None, "text": "已设置" if card is not None else "未设置"},
     }
+
+
+def valid_card_name(name: str) -> bool:
+    """名片只能是程序目录下的「名片.扩展名」，不接受任意路径。"""
+    return name in {f"名片{ext}" for ext in CARD_EXTENSIONS}
+
+
+def card_path():
+    name = (load_settings().get("inquiry", {}).get("card_image") or "").strip()
+    if not valid_card_name(name) or not (ROOT / name).is_file():
+        return None
+    return ROOT / name
 
 
 def task_summaries(limit: int = 50, include_dry: bool = False) -> list[dict]:
@@ -633,6 +653,8 @@ def put_settings():
                 val = str(val)
         except (TypeError, ValueError):
             return jsonify(error=f"「{key}」的值不对：{val}"), 400
+        if key == "card_image" and val.strip() and not valid_card_name(val.strip()):
+            return jsonify(error="名片请通过「更换名片」上传，不支持填写其他路径"), 400
         if typ in (int, float) and (not math.isfinite(val) or val < 0):
             return jsonify(error=f"「{key}」不能是负数"), 400
         if key in {"target_quotes", "first_batch", "next_batch", "max_suppliers", "max_wait_minutes",
@@ -655,9 +677,8 @@ def put_settings():
 
 @app.get("/api/card")
 def card():
-    name = (load_settings().get("inquiry", {}).get("card_image") or "").strip()
-    path = ROOT / name if name else None
-    if not path or not path.exists():
+    path = card_path()
+    if path is None:
         abort(404)
     resp = send_file(path)
     resp.headers["Cache-Control"] = "no-store"
@@ -670,7 +691,7 @@ def upload_card():
     if f is None or not f.filename:
         return jsonify(error="没有收到图片"), 400
     ext = Path(f.filename).suffix.lower()
-    if ext not in (".jpg", ".jpeg", ".png", ".bmp", ".webp"):
+    if ext not in CARD_EXTENSIONS:
         return jsonify(error="只支持 jpg / png / bmp / webp 图片"), 400
     name = f"名片{ext}"
     f.save(ROOT / name)
@@ -692,15 +713,38 @@ def open_browser():
     return jsonify(ok=True)
 
 
+@app.get("/api/deepseek/settings")
+def deepseek_settings():
+    """只返回是否已配置和接口地址，密钥本身不回传页面。"""
+    from inquiry import settings as settings_mod
+    key = settings_mod.DEEPSEEK_API_KEY
+    return jsonify(configured=bool(key), tail=key[-4:] if len(key) >= 8 else "",
+                   base_url=settings_mod.DEEPSEEK_BASE_URL)
+
+
+@app.put("/api/deepseek/settings")
+def save_deepseek_settings():
+    from inquiry import settings as settings_mod
+    body = request.get_json(force=True) or {}
+    key, base_url = body.get("api_key"), body.get("base_url")
+    if key is not None and (not isinstance(key, str) or len(key) > 512):
+        return jsonify(error="密钥格式不正确"), 400
+    if base_url is not None and (not isinstance(base_url, str) or len(base_url) > 512):
+        return jsonify(error="接口地址格式不正确"), 400
+    settings_mod.save_deepseek(key, base_url)
+    return deepseek_settings()
+
+
 @app.post("/api/deepseek/test")
 def deepseek_test():
     from openai import OpenAI
 
-    from inquiry.settings import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL
-    if not DEEPSEEK_API_KEY:
-        return jsonify(error="没有配置 DEEPSEEK_API_KEY（在项目文件夹的 .env 里）"), 400
+    from inquiry import settings as settings_mod
+    if not settings_mod.DEEPSEEK_API_KEY:
+        return jsonify(error="还没有填写 DeepSeek 密钥，请在「设置」页填写后保存"), 400
     try:
-        models = [m.id for m in OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL, timeout=15).models.list().data]
+        models = [m.id for m in OpenAI(api_key=settings_mod.DEEPSEEK_API_KEY, base_url=settings_mod.DEEPSEEK_BASE_URL,
+                                       timeout=15).models.list().data]
     except Exception as e:
         return jsonify(error=f"连接失败：{e}"), 502
     return jsonify(ok=True, models=models)
@@ -721,13 +765,15 @@ def start_background_services():
     start_reply_pump()
 
 def open_window(url: str):
-    """用 D 盘独立 Edge 配置打开界面，避免项目页面缓存写入默认用户配置。"""
-    edge = next((p for p in browser.EDGE_CANDIDATES if p.exists()), None)
+    """用程序目录内的独立 Edge 配置打开界面；找不到 Edge 时退回系统默认浏览器。"""
+    edge = browser.find_edge()
     if edge:
         subprocess.Popen([str(edge), *browser.edge_args(DATA_DIR / "ui_edge_profile", "edge-ui"),
                           f"--app={url}", "--window-size=1440,920"], cwd=ROOT, env=os.environ.copy())
-    else:
-        print(f"没有找到 Edge，请使用配置目录位于 D 盘的浏览器打开：{url}")
+        return
+    import webbrowser
+    print(f"没有找到 Edge，已尝试用默认浏览器打开：{url}", flush=True)
+    webbrowser.open(url)
 
 
 def main():
@@ -742,6 +788,9 @@ def main():
     if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("端口必须在 1–65535 之间")
     ctypes.windll.kernel32.SetConsoleTitleW(f"{APP_NAME} · 后台服务（请勿关闭）")
+    from inquiry import settings as settings_mod
+    settings_mod.ensure_user_files()
+    settings_mod.reload_env()
     lock = service.acquire_lock()
     if lock is None:
         for _ in range(20):

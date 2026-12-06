@@ -65,3 +65,6 @@ temp/
 *.vhd
 *.vhdx
 *.mp4
+
+# 单机便携版打包输出
+dist/
