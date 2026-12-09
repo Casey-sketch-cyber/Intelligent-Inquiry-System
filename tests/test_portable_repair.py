@@ -34,9 +34,18 @@ class PortableRepairTests(unittest.TestCase):
         (self.src / "inquiry/qq.py").write_bytes(b"new QQ")
         (self.src / "inquiry/qq_diagnostics.py").write_bytes(b"diagnostic fixture")
 
+        self.previous_repair = self.path / "前一修复版本"
+        shutil.copytree(self.base, self.previous_repair)
+        marker = json.loads((self.base / "portable.json").read_bytes())
+        marker.update(version="f3dad54", repaired_from="f81795a")
+        (self.previous_repair / "portable.json").write_text(json.dumps(marker), encoding="utf-8")
+        (self.previous_repair / "inquiry/qq.py").write_bytes(b"previous QQ")
+        (self.previous_repair / "inquiry/qq_diagnostics.py").write_bytes(b"previous diagnostic")
+
         with patch.object(repair, "ROOT", self.src):
             zip_path = repair.build(self.path / "repair.zip", "1234abc",
-                                    ["inquiry/qq.py", "inquiry/qq_diagnostics.py"], [self.base])
+                                    ["inquiry/qq.py", "inquiry/qq_diagnostics.py"],
+                                    [self.base, self.previous_repair])
         with zipfile.ZipFile(zip_path) as package:
             package.extractall(self.kit)
 
@@ -84,6 +93,23 @@ class PortableRepairTests(unittest.TestCase):
         self.require_success()
         self.assertEqual(self.version(), "1234abc")
         self.assertEqual(self.read("inquiry/qq_diagnostics.py"), b"diagnostic fixture")
+
+    def test_previous_repair_upgrades_and_keeps_its_own_backup(self):
+        self.base = self.previous_repair
+        self.require_success()
+        self.assertEqual(self.version(), "1234abc")
+        self.assertEqual(json.loads(self.read("portable.json"))["repaired_from"], "f3dad54")
+        self.assertEqual(self.read("inquiry/qq.py"), b"new QQ")
+        self.assertEqual(self.read("inquiry/qq_diagnostics.py"), b"diagnostic fixture")
+        self.assertEqual(self.read("data/customer.db"), b"fixture database")
+        self.assertEqual(self.read("settings.toml"), b"fixture settings")
+        backups = list((self.base / "data/repair-backups").iterdir())
+        self.assertEqual(len(backups), 1)
+        original = backups[0] / "original/inquiry"
+        self.assertEqual((original / "qq.py").read_bytes(), b"previous QQ")
+        self.assertEqual((original / "qq_diagnostics.py").read_bytes(), b"previous diagnostic")
+        self.require_success()
+        self.assertEqual(list((self.base / "data/repair-backups").iterdir()), backups)
 
     def test_refuses_wrong_source_or_tampered_payload(self):
         for path in (self.base / "inquiry/qq.py", self.kit / "files/inquiry/qq.py"):

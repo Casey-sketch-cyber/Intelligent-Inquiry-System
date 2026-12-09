@@ -27,8 +27,8 @@ _WINDOW_STATUS = {
     "not_found": "未找到 QQ 主窗口。请登录 QQ 并打开「消息」页。",
     "minimized": "QQ 主窗口已最小化。请从任务栏恢复 QQ 窗口。",
     "needs_foreground": "已检测到 QQ，但暂时读不到界面。请把 QQ 主窗口切到前台并打开「消息」页。",
-    "messages_unavailable": "已打开 QQ，但未读到会话列表。请切到「消息」页，并检查 QQ 是否有弹窗。",
-    "controls_unavailable": "QQ 在前台，但未提供可读的会话控件。请检查弹窗和「消息」页；若持续出现，可运行修复包中的 QQ 检测。",
+    "messages_unavailable": "QQ 在前台，程序读到了界面，但未识别到会话列表。如果已打开「消息」页且没有弹窗，请运行 QQ 只读检查。",
+    "controls_unavailable": "QQ 在前台，程序暂时无法识别会话列表。如果已打开「消息」页且没有弹窗，请运行 QQ 只读检查。",
 }
 
 
@@ -149,12 +149,16 @@ def _readable_qq_window(hwnd, *, use_renderer):
 
 
 def _probe_main_window(allow_recovery=False):
-    """读取会话列表，仅在独立执行环境允许恢复最小化窗口。"""
+    window, status, _ = _probe_window_handles(_main_window_handles(), allow_recovery=allow_recovery)
+    return window, status
+
+
+def _probe_window_handles(found, *, allow_recovery):
+    """返回会话窗口、状态及用于判断该状态的前台句柄。"""
     from . import isolation
 
-    found = _main_window_handles()
     if not found:
-        return None, "not_found"
+        return None, "not_found", None
 
     checked = set()
     loaded = set()
@@ -167,27 +171,27 @@ def _probe_main_window(allow_recovery=False):
         checked.add(hwnd)
         ready, primary = _readable_qq_window(hwnd, use_renderer=use_renderer)
         if ready is not None:
-            return ready, "ready"
+            return ready, "ready", None
         try:
             if primary is not None and warm_up(primary, 3):
                 loaded.add(hwnd)
                 if _has_conversation_list(primary):
-                    return primary, "ready"
+                    return primary, "ready", None
         except (COMError, OSError, win32gui.error):
             pass
         if allow_recovery and use_renderer and hwnd == win32gui.GetForegroundWindow():
             if qq_accessibility.request_accessibility(hwnd):
                 ready, _ = _readable_qq_window(hwnd, use_renderer=True)
                 if ready is not None:
-                    return ready, "ready"
+                    return ready, "ready", None
     if not checked:
-        return None, "minimized"
-    foreground = win32gui.GetForegroundWindow()
+        return None, "minimized", None
+    foreground = win32gui.GetForegroundWindow() or 0
     if foreground in loaded:
-        return None, "messages_unavailable"
+        return None, "messages_unavailable", foreground
     if foreground in checked:
-        return None, "controls_unavailable"
-    return None, "needs_foreground"
+        return None, "controls_unavailable", foreground
+    return None, "needs_foreground", foreground
 
 
 def main_window():

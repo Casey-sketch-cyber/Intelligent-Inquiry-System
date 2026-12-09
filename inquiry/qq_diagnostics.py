@@ -78,20 +78,33 @@ def _control_signatures(root):
     return {"nodes_checked": checked, "outcome": outcome, "controls": found}
 
 
+def _document_without_conversation_markers(sample):
+    if not sample or sample["outcome"] != "complete":
+        return False
+    controls = sample["controls"]
+    return controls["document"] and not any(controls[key] for key in CONTROL_CLASSES)
+
+
 def collect_report() -> dict:
     """使用正式任务同一套 QQ 检查，额外输出固定字段用于技术支持。"""
     if isolation.ENABLED:
         raise RuntimeError("此诊断只在单机版运行")
     try:
-        foreground = qq.win32gui.GetForegroundWindow()
         windows = qq._main_window_handles()
     except ACCESS_ERRORS:
-        foreground = None
         windows = []
-    try:
-        window, readiness = qq._probe_main_window(allow_recovery=True)
-    except ACCESS_ERRORS:
-        window, readiness = None, "probe_error"
+        window, readiness, foreground = None, "probe_error", None
+    else:
+        try:
+            window, readiness, foreground = qq._probe_window_handles(windows, allow_recovery=True)
+        except ACCESS_ERRORS:
+            window, readiness, foreground = None, "probe_error", None
+    # 成功、最小化等结论无需判断前台。只有这些路径才补取报告用的句柄。
+    if foreground is None:
+        try:
+            foreground = qq.win32gui.GetForegroundWindow()
+        except ACCESS_ERRORS:
+            foreground = None
 
     visible = [hwnd for hwnd, minimized in windows if not minimized]
     hwnd = foreground if foreground in visible else next(iter(visible), None)
@@ -112,7 +125,7 @@ def collect_report() -> dict:
     if renderer is None and renderer_windows:
         renderer = qq._uia_control(renderer_windows[0])
 
-    return {
+    report = {
         "schema_version": 1,
         "readiness": readiness,
         "qq_version": version,
@@ -120,7 +133,7 @@ def collect_report() -> dict:
             "main_count": len(windows),
             "minimized_count": len(windows) - len(visible),
             "renderer_count": len(renderer_windows),
-            "main_in_foreground": foreground in visible,
+            "main_in_foreground": hwnd is not None and foreground == hwnd,
             "same_qq_process_in_foreground": pid is not None and foreground_pid == pid,
         },
         "elevation": {
@@ -132,6 +145,13 @@ def collect_report() -> dict:
         "main_window_controls": _control_signatures(top),
         "renderer_controls": _control_signatures(renderer),
     }
+    if (readiness in {"controls_unavailable", "messages_unavailable"}
+            and report["windows"]["main_in_foreground"] and report["elevation"]["mismatch"] is False
+            and _document_without_conversation_markers(report["main_window_controls"])
+            and (not renderer_windows or (len(renderer_windows) == 1
+                 and _document_without_conversation_markers(report["renderer_controls"])))):
+        report["finding"] = "conversation_controls_unrecognized"
+    return report
 
 
 def main(argv=None) -> int:
@@ -155,6 +175,9 @@ def main(argv=None) -> int:
     readiness = report["readiness"]
     if readiness == "ready":
         print("QQ 自检通过，已读到会话列表。")
+    elif report.get("finding") == "conversation_controls_unrecognized":
+        print("QQ 在前台，权限一致。已读到界面，但工作台使用的五类会话控件均未识别。"
+              "如果已打开「消息」页，可通过腾讯官方渠道更新 QQ，再做一次只读检查。")
     elif readiness in qq._WINDOW_STATUS:
         print(qq._WINDOW_STATUS[readiness])
     else:
