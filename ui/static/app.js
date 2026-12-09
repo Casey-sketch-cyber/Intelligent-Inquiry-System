@@ -585,7 +585,7 @@ function updateLogRunState() {
   const ended = run?.dry_run_ended === true;
   $("#logTrial").hidden = !standalone || !(searching || ended);
   $("#logTrialResults").hidden = !ended;
-  $("#logTrialTitle").textContent = ended ? (run.stopping ? "试运行已停止" : "试运行已结束") : "正在试运行";
+  $("#logTrialTitle").textContent = ended ? (run.dry_run_stopped ? "试运行已停止" : "试运行已结束") : "正在试运行";
   $("#logTrialDetail").textContent = ended ? "本轮 QQ 询价发送 0 条。候选供应商见下方日志。" : "正在搜索候选供应商，本轮不会发送 QQ 询价。";
 }
 

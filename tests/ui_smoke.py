@@ -161,6 +161,9 @@ def main():
                         page.evaluate("refreshOverview()")
                         expect(page.locator("#logTrialTitle")).to_have_text("试运行已结束")
                         expect(page.locator("#logTrialDetail")).to_contain_text("发送 0 条")
+                        server.run_state.return_value["dry_run_stopped"] = True
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logTrialTitle")).to_have_text("试运行已停止")
                         page.locator("#btnTrialTasks").click()
                         page.wait_for_url("**/#/tasks")
                         expect(page.locator("#showDry")).to_be_checked()

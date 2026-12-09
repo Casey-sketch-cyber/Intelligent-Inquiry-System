@@ -169,6 +169,7 @@ def run_state() -> dict:
         state["last_error"] = "\n".join(tail) or f"询价进程异常退出，退出码 {RUN['last_exit']}"
     elif not running and RUN.get("last_kind") == "dry-run" and RUN.get("last_exit") == 0:
         state["dry_run_ended"] = True
+        state["dry_run_stopped"] = RUN.get("stop_requested", False)
     return state
 
 
@@ -189,7 +190,7 @@ def spawn(args: list[str], kind: str, label: str, module=None):
             entry = ["-m", module] if module else ["main.py"]
             RUN.update(proc=subprocess.Popen([str(PY), "-B", *entry, *args], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, env=env,
                                              creationflags=subprocess.CREATE_NO_WINDOW),
-                       kind=kind, label=label, started=time.time(), last_exit=None)
+                       kind=kind, label=label, started=time.time(), last_exit=None, stop_requested=False)
 
 
 @app.errorhandler(ValueError)
@@ -552,9 +553,11 @@ def collection_control():
 
 @app.post("/api/stop")
 def stop_run():
-    if not run_state()["running"]:
-        return jsonify(error="当前没有在运行的询价程序"), 409
-    STOP_FILE.write_text("stop", encoding="utf-8")
+    with SPAWN_LOCK:
+        if not run_state()["running"]:
+            return jsonify(error="当前没有在运行的询价程序"), 409
+        STOP_FILE.write_text("stop", encoding="utf-8")
+        RUN["stop_requested"] = True
     from inquiry import isolation
     if isolation.ENABLED and isolation.MODE == "worker":
         isolation.MANUAL.set()
