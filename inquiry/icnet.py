@@ -314,30 +314,53 @@ def launch_qq(page: Page, row: dict, timeout: float = 20, before_launch=lambda: 
     不能提前关：浏览器"打开QQ"确认框挂在这个标签页上，关掉它确认框也没了。
     """
     li = page.locator("#resultList > li").nth(row["index"])
-    current = page.evaluate(
-        "i => { const a = Array.from(document.querySelectorAll('#resultList > li')[i].querySelectorAll('.result_supply a.result_goCompany')).find(e => e.checkVisibility()); return a ? a.innerText.trim() : ''; }",
-        row["index"],
-    )
-    if current != row["company"]:
-        raise RuntimeError(f"页面行已变化（期望 {row['company']}，实际 {current}），请重新搜索")
+    result_url = page.url
     uin = row["qqs"][0]["uin"]
     icon = li.locator(f'.result_askPrice a.qqicon[inthref*="uin={uin}&"]').locator("visible=true").first
+
+    def check_row():
+        current = page.evaluate(
+            "i => { const row = document.querySelectorAll('#resultList > li')[i]; "
+            "const a = row && Array.from(row.querySelectorAll('.result_supply a.result_goCompany')).find(e => e.checkVisibility()); "
+            "return a ? a.innerText.trim() : ''; }", row["index"],
+        )
+        if page.url != result_url or current != row["company"] or not icon.is_visible():
+            raise RuntimeError("结果页或供应商的 QQ 联系方式已变化，请重新搜索")
+
+    check_row()
     icon.scroll_into_view_if_needed()
     time.sleep(random.uniform(0.6, 1.5))
     icon.hover()
     time.sleep(random.uniform(0.4, 1.0))
-    context = page.context
-    with context.expect_page(timeout=timeout * 1000) as new_page_info:
-        before_launch()
+    before_launch()
+    check_row()
+    # 只接收这个结果页弹出的跳转页。用户切到其他软件时，等待前台不占用弹窗超时。
+    popup = None
+
+    def remember_popup(opened):
+        nonlocal popup
+        if popup is None:
+            popup = opened
+
+    page.on("popup", remember_popup)
+    try:
         icon.click()
         btn = page.locator("#qq_div button.jixuqq").locator("visible=true")
-        try:
-            btn.first.wait_for(timeout=5000)
-            before_launch()
-            btn.first.click()
-        except PlaywrightTimeoutError:
-            pass  # 网站去掉弹窗时，点头像会直接打开链接
-    return new_page_info.value
+        if popup is None:
+            try:
+                btn.first.wait_for(timeout=5000)
+            except PlaywrightTimeoutError:
+                pass  # 网站可能从头像直接打开链接。
+            else:
+                before_launch()
+                if popup is None:
+                    check_row()
+                    # 用户也可能已亲自确认，回到浏览器检查时会收到相应的 popup 事件。
+                    if btn.first.is_visible() and popup is None:
+                        btn.first.click(timeout=5000)
+        return popup if popup is not None else page.wait_for_event("popup", timeout=timeout * 1000)
+    finally:
+        page.remove_listener("popup", remember_popup)
 
 
 OK_ORIGINS_FILE = DATA_DIR / "qq_launch_origins.json"

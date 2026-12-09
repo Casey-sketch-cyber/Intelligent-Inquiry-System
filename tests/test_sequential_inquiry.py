@@ -101,7 +101,7 @@ class SequentialInquiryTests(IsolatedTest):
                             "MANUAL": threading.Event(), "DRAINING": threading.Event()}.items():
             self.patch_for_test(isolation, name, value)
         self.patch_for_test(qq, "ready_main_window", return_value=object())
-        self.patch_for_test(qq, "require_assisted_foreground")
+        self.patch_for_test(qq, "require_qq_launch_allowed")
         self.patch_for_test(qq, "wait_layout_stable")
         self.patch_for_test(qq, "verify_supplier")
         self.patch_for_test(qq, "current_chat_name", side_effect=lambda _: self.active_chat)

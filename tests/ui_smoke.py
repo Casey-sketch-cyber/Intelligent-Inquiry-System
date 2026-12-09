@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from inquiry import db, incidents, llm, qq, runtime, workbench
 from ui import server, service
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 
 def main():
@@ -129,14 +129,59 @@ def main():
                     assert page.locator("#searchRefreshPreview").is_visible()
                     assert not any(r.url.endswith("/api/run") and r.method == "POST" for r in requests)
                     page.screenshot(path=str(output / "batch.png"), full_page=True)
+                    unready = {key: {"ok": True, "text": "模拟"} for key in ("qq", "browser", "deepseek", "card")}
+                    unready["qq"] = {"ok": False, "text": "未找到主窗口"}
+                    unready["browser"] = {"ok": False, "code": "closed", "text": "未启动"}
+                    with patch.object(server, "env_status", return_value=unready):
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#newLoginAction")).to_be_visible()
+                        page.locator("#dryRun").locator("..").click()
+                        expect(page.locator("#btnStart")).to_be_disabled()
+                        expect(page.locator("#startBlockReason")).to_contain_text("请在本机登录 QQ")
+                        page.locator("#dryRun").locator("..").click()
+                        expect(page.locator("#btnStart")).to_be_enabled()
+                    page.evaluate("Object.defineProperty(crypto, 'randomUUID', {value: undefined, configurable: true})")
                     with page.expect_response(lambda res: res.url.endswith("/api/run")
                                               and res.request.method == "POST") as refreshed_run:
                         page.locator("#btnStart").click()
                     assert refreshed_run.value.ok, refreshed_run.value.text()
                     assert refreshed_run.value.request.post_data_json["refresh_search"] is True
                     assert refreshed_run.value.request.post_data_json["dry_run"] is True
+                    assert "request_id" not in refreshed_run.value.request.post_data_json
                     assert "--refresh-search" in spawn.call_args.args[0]
                     page.wait_for_url("**/#/log")
+                    page.evaluate("delete crypto.randomUUID")
+                    with patch.object(server, "run_state", return_value={"running": True, "kind": "dry-run",
+                                                                        "stopping": False}):
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logTrialTitle")).to_have_text("正在试运行")
+                        expect(page.locator("#logTrialResults")).to_be_hidden()
+                    with patch.object(server, "run_state", return_value={"running": False, "dry_run_ended": True,
+                                                                        "stopping": False}):
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logTrialTitle")).to_have_text("试运行已结束")
+                        expect(page.locator("#logTrialDetail")).to_contain_text("发送 0 条")
+                        server.run_state.return_value["dry_run_stopped"] = True
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logTrialTitle")).to_have_text("试运行已停止")
+                        page.locator("#btnTrialTasks").click()
+                        page.wait_for_url("**/#/tasks")
+                        expect(page.locator("#showDry")).to_be_checked()
+                    page.goto(base + "#/log")
+                    with patch.object(server, "run_state", return_value={"running": True, "kind": "run",
+                                                                        "stopping": False,
+                                                                        "waiting_reason": "请把 QQ 主窗口切到前台"}):
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logWaitingTitle")).to_have_text("等待 QQ 协助")
+                        expect(page.locator("#logWaitingDetail")).to_have_text("请把 QQ 主窗口切到前台")
+                        expect(page.locator("#btnLogStop")).to_be_enabled()
+                    with patch.object(server, "run_state", return_value={"running": False, "stopping": False,
+                                                                        "last_error": "模拟错误：无法启动专用 Edge"}):
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logWaiting")).to_be_hidden()
+                        expect(page.locator("#logTrial")).to_be_hidden()
+                        expect(page.locator("#logRunError")).to_be_visible()
+                        expect(page.locator("#logRunErrorDetail")).to_have_text("模拟错误：无法启动专用 Edge")
                     page.goto(base + "#/settings")
                     toggle = page.locator('[data-k="inquiry.send_card"]')
                     toggle.wait_for(state="attached")
@@ -158,6 +203,16 @@ def main():
                     assert saved_cache_settings.value.ok
                     assert server.load_settings()["filter"]["search_cache_hours"] == 0
                     page.screenshot(path=str(output / "settings.png"), full_page=True)
+                    page.goto(base + "#/new")
+                    expect(page.locator("#view .notice")).to_contain_text("QQ 前台协助已关闭")
+                    page.goto(base + "#/settings")
+                    page.locator('[data-k="desktop.foreground_assist"]').locator("..").click()
+                    with page.expect_response(lambda res: res.url.endswith("/api/settings")
+                                              and res.request.method == "PUT") as saved_assist:
+                        page.locator("#btnSave").click()
+                    assert saved_assist.value.ok
+                    page.goto(base + "#/new")
+                    expect(page.locator("#view .notice")).to_contain_text("QQ 前台协助已开启")
                     assert not errors, errors
                     browser.close()
                 print("UI smoke passed: model grouping/search, suggestion edit/rejection, runtime incident summaries, batch preview, card toggle and cache controls.")

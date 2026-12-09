@@ -1,18 +1,20 @@
 """操作桌面版 QQ（QQNT，Electron）：通过 Windows UI Automation 读取界面、发送消息。
 
-QQNT 的网页内容默认不对外暴露控件树；第一次有 UIA 客户端访问时会自动打开，所以先 warm_up() 再读。
-控件靠网页里的 class 名定位（UIA 的 ClassName 就是 HTML class）。
+QQNT 通过 Chromium 暴露控件。主窗口读不到时，可以从同一窗口的渲染控件读取。
+控件靠页面里的 class 名定位（UIA 的 ClassName 就是 HTML class）。
 """
 import random
 import time
+from dataclasses import dataclass
 
+from comtypes import COMError
 import uiautomation as auto
 import win32api
 import win32con
 import win32gui
 import win32process
 
-from . import incidents
+from . import incidents, qq_accessibility
 from .history import HistoryReadError, read_history
 from .identity import SendUncertainError, SupplierIdentityError, identity_error
 from .runtime import DATA_DIR
@@ -21,13 +23,50 @@ auto.SetGlobalSearchTimeout(2)
 auto.Logger.SetLogFile(str(DATA_DIR / "uiautomation.log"))
 FOREGROUND_ASSIST = False
 
+_WINDOW_STATUS = {
+    "not_found": "未找到 QQ 主窗口。请登录 QQ 并打开「消息」页。",
+    "minimized": "QQ 主窗口已最小化。请从任务栏恢复 QQ 窗口。",
+    "needs_foreground": "已检测到 QQ，但暂时读不到界面。请把 QQ 主窗口切到前台并打开「消息」页。",
+    "messages_unavailable": "QQ 在前台，程序读到了界面，但未识别到会话列表。如果已打开「消息」页且没有弹窗，请运行 QQ 只读检查。",
+    "controls_unavailable": "QQ 在前台，程序暂时无法识别会话列表。如果已打开「消息」页且没有弹窗，请运行 QQ 只读检查。",
+}
+
 
 class DesktopDeferred(HistoryReadError):
     """后台能力不足或用户切走；保留进度，绝不夺取焦点。"""
 
 
+class QQForegroundRequired(DesktopDeferred):
+    """本轮已允许前台输入，等 QQ 回到前台即可重新核对当前步骤。"""
+
+
 class EditorUnavailable(DesktopDeferred):
     """编辑器控件暂时不可读，等待 QQ 就绪后可重试。"""
+
+
+class MainWindowUnavailable(DesktopDeferred):
+    """QQ 窗口未就绪，提供可显示给用户的原因。"""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(_WINDOW_STATUS[code])
+
+
+@dataclass(frozen=True)
+class _QQWindow:
+    """用已核验主窗口做桌面操作，用其渲染子窗口读取控件。"""
+    hwnd: int
+    content: auto.Control
+
+    @property
+    def NativeWindowHandle(self):
+        return self.hwnd
+
+    def Control(self, **kwargs):
+        return self.content.Control(**kwargs)
+
+    def DocumentControl(self, **kwargs):
+        return self.content.DocumentControl(**kwargs)
 
 
 def require_assisted_foreground(win):
@@ -36,8 +75,34 @@ def require_assisted_foreground(win):
         if not isolation.ensure_qq_foreground(win):
             raise DesktopDeferred("执行电脑中的 QQ 暂未就绪")
         return
-    if not FOREGROUND_ASSIST or win32gui.IsIconic(win.NativeWindowHandle) or not activate(win):
-        raise DesktopDeferred("此步骤需要 QQ 前台协助；已暂停，未移动鼠标。请开启前台协助并手动打开 QQ")
+    _require_assist_window(win)
+    if not activate(win):
+        raise QQForegroundRequired("本次任务已开启前台协助，正在等待 QQ 主窗口回到前台。请切回 QQ，以便继续当前步骤。")
+
+
+def _require_assist_window(win):
+    if not FOREGROUND_ASSIST:
+        raise DesktopDeferred("本次任务未开启 QQ 前台协助。请安全停止，在设置中开启并保存，再开始询价。")
+    if not win32gui.IsWindow(win.NativeWindowHandle):
+        raise DesktopDeferred("本次任务使用的 QQ 主窗口已关闭。请安全停止，打开 QQ 后再开始询价。")
+    if win32gui.IsIconic(win.NativeWindowHandle):
+        raise QQForegroundRequired("本次任务已开启前台协助，QQ 主窗口已最小化。请从任务栏还原 QQ。")
+
+
+def require_qq_launch_allowed(win, page):
+    """网页按钮可在本次询价的窗口间交接，QQ 鼠标键盘操作仍单独核对前台。"""
+    from . import browser, isolation
+    if isolation.ENABLED:
+        require_assisted_foreground(win)
+        return
+    _require_assist_window(win)
+    foreground = win32gui.GetForegroundWindow()
+    if foreground == win.NativeWindowHandle:
+        return
+    if (foreground and browser.is_inquiry_window(foreground, page.url)
+            and foreground == win32gui.GetForegroundWindow()):
+        return
+    raise DesktopDeferred("本次任务已开启前台协助，正在等待打开供应商会话。请切回询价工作台、该型号的专用搜索页或 QQ 主窗口。")
 
 
 def exe_of(pid: int) -> str:
@@ -52,39 +117,117 @@ def qq_windows() -> list:
     return [w for w in auto.GetRootControl().GetChildren() if exe_of(w.ProcessId).lower().endswith("\\qq.exe")]
 
 
-def main_window():
-    """QQ 主窗口。找不到返回 None。
-
-    QQ 有好几个标题都叫 "QQ" 的顶层窗口（隐藏的辅助窗口、小窗口），只能按"可见、够大、里面有会话列表"来认。
-    不显示隐藏窗口。普通模式不恢复最小化窗口；配对的虚拟机可恢复自己的 QQ 主窗口。
-    """
+def _main_window_handles():
+    """只枚举符合主窗口尺寸的可见 QQ 顶层窗口。"""
     found = []
 
     def cb(hwnd, _):
-        if (win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1" and win32gui.GetWindowText(hwnd) == "QQ"
-                and win32gui.IsWindowVisible(hwnd)):
+        try:
+            if (win32gui.GetClassName(hwnd) != "Chrome_WidgetWin_1" or win32gui.GetWindowText(hwnd) != "QQ"
+                    or not win32gui.IsWindowVisible(hwnd)):
+                return True
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            if exe_of(pid).lower().endswith("\\qq.exe"):
-                found.append(hwnd)
+            if not exe_of(pid).lower().endswith("\\qq.exe"):
+                return True
+            minimized = win32gui.IsIconic(hwnd)
+            l, t, r, b = win32gui.GetWindowPlacement(hwnd)[4] if minimized else win32gui.GetWindowRect(hwnd)
+            if r - l >= 400 and b - t >= 300:
+                found.append((hwnd, minimized))
+        except win32gui.error:
+            # QQ 可能在枚举期间关闭辅助窗口。
+            pass
         return True
 
     win32gui.EnumWindows(cb, None)
-    for hwnd in found:
-        if win32gui.IsIconic(hwnd):
-            l, t, r, b = win32gui.GetWindowPlacement(hwnd)[4]  # 最小化前的位置
-        else:
-            l, t, r, b = win32gui.GetWindowRect(hwnd)
-        if r - l < 400 or b - t < 300:
-            continue
-        if win32gui.IsIconic(hwnd):
-            from . import isolation
+    return found
+
+
+def main_window_status() -> dict:
+    """网页状态使用的轻量窗口检测，不读取 QQ 控件或改变前台。"""
+    found = _main_window_handles()
+    if any(not minimized for _, minimized in found):
+        return {"ok": True, "code": "window_detected", "text": "已检测到窗口"}
+    code = "minimized" if found else "not_found"
+    return {"ok": False, "code": code, "text": "主窗口已最小化" if found else "未找到主窗口"}
+
+
+def _uia_control(hwnd):
+    try:
+        return auto.ControlFromHandle(hwnd)
+    except (COMError, OSError, win32gui.error):
+        # 窗口存在时，Windows 仍可能暂时无法提供控件。
+        return None
+
+
+def _has_conversation_list(control):
+    try:
+        return control is not None and find(control, "recent-contact-list") is not None
+    except (COMError, OSError, win32gui.error):
+        return False
+
+
+def _readable_qq_window(hwnd, *, use_renderer):
+    primary = _uia_control(hwnd)
+    if _has_conversation_list(primary):
+        return primary, primary
+    if use_renderer:
+        for child in qq_accessibility.renderer_handles(hwnd):
+            content = _uia_control(child)
+            if _has_conversation_list(content):
+                return _QQWindow(hwnd, content), primary
+    return None, primary
+
+
+def _probe_main_window(allow_recovery=False):
+    window, status, _ = _probe_window_handles(_main_window_handles(), allow_recovery=allow_recovery)
+    return window, status
+
+
+def _probe_window_handles(found, *, allow_recovery):
+    """返回会话窗口、状态及用于判断该状态的前台句柄。"""
+    from . import isolation
+
+    if not found:
+        return None, "not_found", None
+
+    checked = set()
+    loaded = set()
+    use_renderer = not isolation.ENABLED
+    for hwnd, minimized in found:
+        if minimized:
             if not isolation.ENABLED or isolation.MANUAL.is_set() or isolation.DRAINING.is_set():
                 continue
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win = auto.ControlFromHandle(hwnd)
-        if warm_up(win, 3) and find(win, "recent-contact-list") is not None:
-            return win
-    return None
+        checked.add(hwnd)
+        ready, primary = _readable_qq_window(hwnd, use_renderer=use_renderer)
+        if ready is not None:
+            return ready, "ready", None
+        try:
+            if primary is not None and warm_up(primary, 3):
+                loaded.add(hwnd)
+                if _has_conversation_list(primary):
+                    return primary, "ready", None
+        except (COMError, OSError, win32gui.error):
+            pass
+        if allow_recovery and use_renderer and hwnd == win32gui.GetForegroundWindow():
+            if qq_accessibility.request_accessibility(hwnd):
+                ready, _ = _readable_qq_window(hwnd, use_renderer=True)
+                if ready is not None:
+                    return ready, "ready", None
+    if not checked:
+        return None, "minimized", None
+    foreground = win32gui.GetForegroundWindow() or 0
+    if foreground in loaded:
+        return None, "messages_unavailable", foreground
+    if foreground in checked:
+        return None, "controls_unavailable", foreground
+    return None, "needs_foreground", foreground
+
+
+def main_window():
+    """返回会话列表可读的 QQ 主窗口，找不到则返回 None。"""
+    win, _ = _probe_main_window()
+    return win
 
 
 def find(parent, cls_part: str, control_type=None, depth: int = 40):
@@ -111,9 +254,9 @@ def warm_up(win, timeout: float = 6.0) -> bool:
 
 
 def ready_main_window():
-    win = main_window()
+    win, code = _probe_main_window(allow_recovery=True)
     if win is None:
-        raise DesktopDeferred("请登录 QQ 并打开主窗口（可被其他窗口遮挡，请勿最小化或只留托盘）")
+        raise MainWindowUnavailable(code)
     return win
 
 

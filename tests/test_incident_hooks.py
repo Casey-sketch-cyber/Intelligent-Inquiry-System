@@ -67,7 +67,7 @@ class IncidentHooksTest(IsolatedTest):
                 task = Task(db.create_task(part, 5000), part, 5000, "请报价")
                 self.record.reset_mock()
                 with patch.object(isolation, "ENABLED", False), \
-                     patch.object(qq, "require_assisted_foreground"), \
+                     patch.object(qq, "require_qq_launch_allowed"), \
                      patch.object(qq, "current_chat_name", return_value=None), \
                      patch.object(icnet, "find_row", return_value=(Mock(), row)), \
                      patch.object(icnet, "launch_qq", return_value=Mock()), \
@@ -104,6 +104,7 @@ class IncidentHooksTest(IsolatedTest):
         row = {"company": "测试电子有限公司", "qqs": [{"uin": "12345"}]}
         with patch.object(runner, "open_chat", return_value="测试会话"), \
              patch.object(runner, "wait_rate_limit", return_value=True), \
+             patch.object(qq, "current_chat_name", return_value="测试会话"), \
              patch.object(isolation, "check_sending"), patch.object(qq, "verify_supplier"), \
              patch.object(qq, "wait_layout_stable"), patch.object(qq, "read_messages", return_value=[]), \
              patch.object(qq, "editor_of", return_value=None):

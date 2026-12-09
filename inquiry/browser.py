@@ -8,6 +8,7 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .settings import DATA_DIR
 from .runtime import CACHE_DIR, DOWNLOAD_DIR, ROOT, require_d_path
@@ -39,6 +40,73 @@ def find_edge() -> Path | None:
         if os.environ.get(name):
             candidates.append(Path(os.environ[name]) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
     return next((path for path in candidates if path.is_file()), None)
+
+
+def _edge_arguments(pid: int) -> list[str]:
+    """按当前窗口的进程号查一条记录，保留 Windows 对带空格参数的解析。"""
+    import win32api
+    import win32com.client
+
+    rows = win32com.client.GetObject("winmgmts:").ExecQuery(
+        f"SELECT CommandLine FROM Win32_Process WHERE ProcessId={int(pid)} AND Name='msedge.exe'")
+    cmd = next((row.CommandLine for row in rows), None)
+    return win32api.CommandLineToArgv(cmd) if cmd else []
+
+
+def _edge_address(hwnd: int) -> str:
+    """只读 Edge 原生地址栏，网页内的输入框不作为窗口身份依据。"""
+    import uiautomation as auto
+
+    window = auto.ControlFromHandle(hwnd)
+    if window is None:
+        return ""
+    toolbar = window.ToolBarControl(ClassName="EdgeToolbarView", searchDepth=9)
+    if not toolbar.Exists(0, 0):
+        return ""
+    container = toolbar.GetParentControl()
+    if container is None or container.ClassName != "TopContainerView":
+        return ""
+    address = toolbar.EditControl(ClassName="OmniboxViewViews", searchDepth=4)
+    if not address.Exists(0, 0) or address.IsOffscreen or address.HasKeyboardFocus:
+        return ""
+    pattern = address.GetValuePattern()
+    return (pattern.Value or "").strip() if pattern else ""
+
+
+def is_inquiry_window(hwnd: int, result_url: str) -> bool:
+    """只认可本安装的工作台窗口，或其专用 Edge 当前显示的这张搜索结果页。"""
+    from comtypes import COMError
+    import pywintypes
+    import win32gui
+    import win32process
+    from ui import service
+
+    try:
+        target = urlsplit(result_url)
+        if (target.scheme != "https" or target.netloc not in {"www.ic.net.cn", "ic.net.cn"}
+                or not target.path.startswith("/search/")):
+            return False
+        if (win32gui.GetClassName(hwnd) != "Chrome_WidgetWin_1" or win32gui.IsIconic(hwnd)
+                or not win32gui.IsWindowVisible(hwnd)):
+            return False
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        args = _edge_arguments(pid)
+        profiles = [Path(arg.split("=", 1)[1]) for arg in args if arg.startswith("--user-data-dir=")]
+        if profiles == [DATA_DIR / "ui_edge_profile"]:
+            # 独立应用窗口没有普通标签栏，用其启动地址、应用窗口标题及本机服务共同确认。
+            title = win32gui.GetWindowText(hwnd)
+            if title != "天芯智能询价系统" and not title.endswith(" · 天芯智能询价系统"):
+                return False
+            url = service.existing_url()
+            return bool(url and f"--app={url}" in args)
+        if profiles != [PROFILE_DIR] or f"--remote-debugging-port={CDP_PORT}" not in args:
+            return False
+        address = _edge_address(hwnd)
+        if "://" not in address:
+            address = "https://" + address
+        return urlsplit(address)._replace(fragment="") == target._replace(fragment="")
+    except (OSError, COMError, pywintypes.error, pywintypes.com_error, ValueError, LookupError):
+        return False
 
 
 def edge_args(profile: Path, cache_name: str) -> list[str]:

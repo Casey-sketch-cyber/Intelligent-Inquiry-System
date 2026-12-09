@@ -211,7 +211,7 @@ class SearchCacheTests(IsolatedTest):
              patch.object(runner_module.browser_mod, "connect", return_value=(None, context)), \
              patch.object(runner_module.report, "build", return_value="测试报告"), \
              patch.object(Runner, "wait_for_qq", return_value=True), \
-             patch.object(qq, "require_assisted_foreground"), \
+             patch.object(qq, "require_qq_launch_allowed"), \
              patch.object(qq, "verify_supplier"), \
              patch.object(qq, "wait_layout_stable"), \
              patch.object(qq, "current_chat_name", side_effect=lambda _: active_chat), \
