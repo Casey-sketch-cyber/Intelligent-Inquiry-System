@@ -72,14 +72,12 @@ def main():
     ap.add_argument("--vm-guest", action="store_true", help="仅供已配对虚拟机中的执行进程使用")
     ap.add_argument("--worker", action="store_true", help="仅供已配对的另一台 QQ 工作机使用")
     args = ap.parse_args()
-    from inquiry import qq, dispatch
+    from inquiry import qq, dispatch, isolation
     if args.worker or (DATA_DIR / "worker.json").exists():
         if args.vm_guest or (DATA_DIR / "vm_guest.json").exists():
             raise RuntimeError("执行环境角色冲突，未启动 QQ 操作")
-        from inquiry import isolation
         isolation.enable_worker()
     elif args.vm_guest or (DATA_DIR / "vm_guest.json").exists():
-        from inquiry import isolation
         isolation.enable_guest()
     qq.FOREGROUND_ASSIST = args.foreground_assist
 
@@ -105,6 +103,8 @@ def main():
     lock = acquire_lock()  # noqa: F841  进程结束时自动释放
     if parts:
         log("开始询价：" + "，".join(f"{p}×{q}" for p, q in parts) + ("（试运行）" if args.dry_run else ""))
+        if not args.dry_run and not isolation.ENABLED:
+            log("本次询价的 QQ 前台协助已" + ("开启" if qq.FOREGROUND_ASSIST else "关闭"))
     Runner(parts, dry_run=args.dry_run, only=args.only, message=args.message, resume=args.resume,
            max_suppliers=args.max, refresh_search=args.refresh_search).run()
 

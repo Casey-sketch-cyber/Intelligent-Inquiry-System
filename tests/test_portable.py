@@ -1,9 +1,11 @@
 """离线验证单机便携版：任意盘符、内置默认配置、界面保存密钥和本机访问保护。"""
 import os
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
-from inquiry import analysis, browser, db, llm, runtime, settings, workbench
+import main as cli
+from inquiry import analysis, browser, db, isolation, llm, qq, runtime, settings, workbench
 from test_reliability import IsolatedTest
 from ui import server
 
@@ -107,6 +109,28 @@ class LocalServerTests(IsolatedTest):
         self.enterContext(patch.object(settings, "DEEPSEEK_API_KEY", ""))
         self.enterContext(patch.object(settings, "DEEPSEEK_BASE_URL", settings.DEFAULT_BASE_URL))
         self.client = server.app.test_client()
+
+    def test_single_inquiry_receives_saved_foreground_assist(self):
+        self.enterContext(patch.object(isolation, "ENABLED", False))
+        self.enterContext(patch.object(cli, "DATA_DIR", self.path))
+        self.enterContext(patch.object(server, "STOP_FILE", self.path / "stop.flag"))
+        self.enterContext(patch.object(server, "run_state", return_value={"running": False}))
+        spawn = self.enterContext(patch.object(server, "spawn"))
+        self.enterContext(patch.object(cli, "acquire_lock"))
+        self.enterContext(patch.object(cli, "Runner"))
+        self.enterContext(patch.object(qq, "FOREGROUND_ASSIST"))
+        log = self.enterContext(patch.object(cli, "log"))
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                saved = self.client.put("/api/settings", json={"desktop": {"foreground_assist": enabled}})
+                self.assertEqual(saved.status_code, 200)
+                response = self.client.post("/api/run", json={"parts": [{"part": "TEST", "qty": 5000}]})
+                self.assertEqual(response.status_code, 200)
+                args = spawn.call_args.args[0]
+                with patch.object(sys, "argv", ["main.py", *args]):
+                    cli.main()
+                self.assertIs(qq.FOREGROUND_ASSIST, enabled)
+                log.assert_called_with("本次询价的 QQ 前台协助已" + ("开启" if enabled else "关闭"))
 
     def test_key_is_saved_from_ui_and_never_returned(self):
         self.assertFalse(self.client.get("/api/deepseek/settings").get_json()["configured"])

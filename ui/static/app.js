@@ -241,18 +241,20 @@ async function stopCurrentRun() {
 }
 
 // ---------- 新建询价 ----------
-async function ensureSettings() {
-  if (!S.settings) S.settings = await api("/api/settings");
-  return S.settings;
-}
-
 async function renderNew() {
   if(S.ov?.runtime?.dedicated_worker && !S.newInitialized){S.dryRun=false;S.newInitialized=true;}
   const view = $("#view");
   view.dataset.page = "new";
   view.innerHTML = empty("正在加载…", "clock");
   let st;
-  try { st = await ensureSettings(); } catch (e) { view.innerHTML = empty(e.message, "alert"); return; }
+  try {
+    st = await api("/api/settings");
+  } catch (e) {
+    if (view.dataset.page === "new") view.innerHTML = empty(e.message, "alert");
+    return;
+  }
+  if (view.dataset.page !== "new") return;
+  S.settings = st;
   const inq = st.settings.inquiry || {};
   view.innerHTML = `
     <div class="grid g3 fade">
@@ -298,7 +300,11 @@ async function renderNew() {
         </div>
         <div><button class="btn btn-primary btn-lg" id="btnStart" aria-describedby="startBlockReason" style="width:100%">${icon("play")}开始询价</button>
           <p class="small muted" id="startBlockReason" role="status" hidden></p></div>
-        <div class="notice">${icon("alert")}<div>${S.ov?.runtime?.dedicated_worker ? "QQ 操作只在第二台执行，本机可照常使用。请保持第二台登录且不要手动操作它；登录或处理验证码前可在本机暂停全部操作。" : "默认后台处理，不抢鼠标。若 QQ 不支持后台切换或发送，请在设置开启「前台协助」并手动打开 QQ；切换到其他软件后暂停。"}</div></div>
+        <div class="notice">${icon("alert")}<div>${S.ov?.runtime?.dedicated_worker
+          ? "QQ 操作只在第二台执行，本机可照常使用。请保持第二台登录且不要手动操作它；登录或处理验证码前可在本机暂停全部操作。"
+          : st.settings.desktop?.foreground_assist
+            ? "QQ 前台协助已开启。搜索时可停留在工作台或专用浏览器。若日志提示需要在 QQ 输入，请切回 QQ 主窗口。"
+            : 'QQ 前台协助已关闭。联系新供应商前，请在<a href="#/settings">设置</a>中开启并点「保存设置」。'}</div></div>
       </div>
     </div>`;
   renderParts();
@@ -736,7 +742,7 @@ async function renderSettings() {
       </div>
       <div class="card">
         <div class="card-h"><h3>操作方式与供应商筛选</h3></div>
-        <div class="card-b" style="display:grid;gap:14px">${sw("desktop.foreground_assist")}<p class="small muted">默认后台模式只使用 QQ 提供的无障碍接口。首次唤起新会话、图片或不支持后台的控件需要前台协助；开启后仍不会抢回焦点。其他软件可正常使用，待处理步骤保留。</p>${sw("filter.require_enough_stock")}${sw("filter.only_today")}${num("filter.max_pages")}${num("filter.search_cache_hours")}</div>
+        <div class="card-b" style="display:grid;gap:14px">${sw("desktop.foreground_assist")}<p class="small muted">单机版联系新供应商时需要前台协助。修改开关后，点「保存设置」，下次开始询价时生效。</p>${sw("filter.require_enough_stock")}${sw("filter.only_today")}${num("filter.max_pages")}${num("filter.search_cache_hours")}</div>
       </div>
       <div class="card">
         <div class="card-h"><h3>DeepSeek 解析</h3><span class="small muted" id="dsStatus" role="status"></span></div>

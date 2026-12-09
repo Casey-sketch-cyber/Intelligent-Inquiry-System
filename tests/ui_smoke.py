@@ -203,6 +203,16 @@ def main():
                     assert saved_cache_settings.value.ok
                     assert server.load_settings()["filter"]["search_cache_hours"] == 0
                     page.screenshot(path=str(output / "settings.png"), full_page=True)
+                    page.goto(base + "#/new")
+                    expect(page.locator("#view .notice")).to_contain_text("QQ 前台协助已关闭")
+                    page.goto(base + "#/settings")
+                    page.locator('[data-k="desktop.foreground_assist"]').locator("..").click()
+                    with page.expect_response(lambda res: res.url.endswith("/api/settings")
+                                              and res.request.method == "PUT") as saved_assist:
+                        page.locator("#btnSave").click()
+                    assert saved_assist.value.ok
+                    page.goto(base + "#/new")
+                    expect(page.locator("#view .notice")).to_contain_text("QQ 前台协助已开启")
                     assert not errors, errors
                     browser.close()
                 print("UI smoke passed: model grouping/search, suggestion edit/rejection, runtime incident summaries, batch preview, card toggle and cache controls.")

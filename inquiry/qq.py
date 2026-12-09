@@ -36,6 +36,10 @@ class DesktopDeferred(HistoryReadError):
     """后台能力不足或用户切走；保留进度，绝不夺取焦点。"""
 
 
+class QQForegroundRequired(DesktopDeferred):
+    """本轮已允许前台输入，等 QQ 回到前台即可重新核对当前步骤。"""
+
+
 class EditorUnavailable(DesktopDeferred):
     """编辑器控件暂时不可读，等待 QQ 就绪后可重试。"""
 
@@ -71,8 +75,34 @@ def require_assisted_foreground(win):
         if not isolation.ensure_qq_foreground(win):
             raise DesktopDeferred("执行电脑中的 QQ 暂未就绪")
         return
-    if not FOREGROUND_ASSIST or win32gui.IsIconic(win.NativeWindowHandle) or not activate(win):
-        raise DesktopDeferred("此步骤需要 QQ 前台协助；已暂停，未移动鼠标。请开启前台协助并手动打开 QQ")
+    _require_assist_window(win)
+    if not activate(win):
+        raise QQForegroundRequired("本次任务已开启前台协助，正在等待 QQ 主窗口回到前台。请切回 QQ，以便继续当前步骤。")
+
+
+def _require_assist_window(win):
+    if not FOREGROUND_ASSIST:
+        raise DesktopDeferred("本次任务未开启 QQ 前台协助。请安全停止，在设置中开启并保存，再开始询价。")
+    if not win32gui.IsWindow(win.NativeWindowHandle):
+        raise DesktopDeferred("本次任务使用的 QQ 主窗口已关闭。请安全停止，打开 QQ 后再开始询价。")
+    if win32gui.IsIconic(win.NativeWindowHandle):
+        raise QQForegroundRequired("本次任务已开启前台协助，QQ 主窗口已最小化。请从任务栏还原 QQ。")
+
+
+def require_qq_launch_allowed(win, page):
+    """网页按钮可在本次询价的窗口间交接，QQ 鼠标键盘操作仍单独核对前台。"""
+    from . import browser, isolation
+    if isolation.ENABLED:
+        require_assisted_foreground(win)
+        return
+    _require_assist_window(win)
+    foreground = win32gui.GetForegroundWindow()
+    if foreground == win.NativeWindowHandle:
+        return
+    if (foreground and browser.is_inquiry_window(foreground, page.url)
+            and foreground == win32gui.GetForegroundWindow()):
+        return
+    raise DesktopDeferred("本次任务已开启前台协助，正在等待打开供应商会话。请切回询价工作台、该型号的专用搜索页或 QQ 主窗口。")
 
 
 def exe_of(pid: int) -> str:

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from playwright.sync_api import sync_playwright
 
 from . import browser as browser_mod
-from . import db, icnet, incidents, llm, qq, report, search_pacing, workbench, dispatch
+from . import db, icnet, incidents, isolation, llm, qq, report, search_pacing, workbench, dispatch
 from .history import HistoryReadError, covers_previous, normalized
 from .identity import SendUncertainError, SupplierIdentityError, name_matches
 from .settings import DATA_DIR, ROOT, SETTINGS
@@ -42,6 +42,18 @@ def qty_k(q: int) -> str:
     if q >= 1000 and q % 100 == 0:
         return f"{q / 1000:g}k"
     return str(q)
+
+
+def show_qq_wait(reason: str | None):
+    if os.environ.get(UI_CHILD_ENV) != "1":
+        return
+    try:
+        if reason:
+            QQ_STARTUP_WAIT.write_text(reason, encoding="utf-8")
+        else:
+            QQ_STARTUP_WAIT.unlink(missing_ok=True)
+    except OSError:
+        pass  # 日志仍保留等待原因。
 
 
 def render_message(template: str, part: str, qty: int) -> str:
@@ -112,7 +124,6 @@ class Runner:
     def wait_for_qq(self):
         """等待用户恢复 QQ；不主动恢复、前置或点击窗口。"""
         last_reason = None
-        report_wait = os.environ.get(UI_CHILD_ENV) == "1"
         try:
             while not self.stop_requested():
                 try:
@@ -122,11 +133,7 @@ class Runner:
                     if reason != last_reason:
                         log(f"等待 QQ 就绪，尚未开始本轮操作：{reason}")
                         last_reason = reason
-                        if report_wait:
-                            try:
-                                QQ_STARTUP_WAIT.write_text(reason, encoding="utf-8")
-                            except OSError:
-                                pass  # 日志仍保留等待原因。
+                        show_qq_wait(reason)
                     self.idle(5, poll=False)
                 else:
                     if last_reason:
@@ -134,11 +141,8 @@ class Runner:
                     return True
             return False
         finally:
-            if report_wait and last_reason:
-                try:
-                    QQ_STARTUP_WAIT.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            if last_reason:
+                show_qq_wait(None)
 
     # ---------- 安全停止 ----------
     def stop_requested(self) -> bool:
@@ -293,7 +297,7 @@ class Runner:
                     t.candidates.appendleft(row)
                     # 保留此前等待 QQ 协助且不消耗报价时限的行为。
                     t.started_at += 30
-                    self.idle(30)
+                    self.idle(30, poll=False)
             tabs.close(t.part_no)
 
     def loop(self, context):
@@ -483,12 +487,9 @@ class Runner:
                                    (company, uin)).fetchone()
         if known_chat and qq.open_recent(self.win, known_chat[0], cancelled=self.stop_requested):
             return known_chat[0]
-        # 浏览器的 QQ 协议唤起会切换窗口；只能由用户明确开启前台协助且 QQ 已在前台时执行。
-        from . import isolation
+        # 网页定位允许后台读取；实际点击前再检查当前桌面是否允许唤起。
         dedicated = isolation.ENABLED and isolation.MODE == "worker"
-        if not dedicated:
-            qq.require_assisted_foreground(self.win)
-        elif isolation.MANUAL.is_set() or isolation.DRAINING.is_set():
+        if dedicated and (isolation.MANUAL.is_set() or isolation.DRAINING.is_set()):
             raise qq.DesktopDeferred("工作机已暂停，未打开新会话")
 
         found = None
@@ -519,25 +520,64 @@ class Runner:
         self.page, row = found
         if row["qqs"][0]["uin"] == uin:
             db.save_supplier_qq_link(t.id, company, row["qqs"][0])
+        if not isolation.ENABLED:
+            self.wait_for_web_launch(company)
         return self._await_qq_launch(
             company, dedicated=dedicated,
             launch=lambda before_launch: icnet.launch_qq(self.page, row, before_launch=before_launch),
         )
 
+    def wait_for_web_launch(self, company):
+        if not self.wait_for_desktop(
+            f"从 IC交易网打开「{company}」的 QQ 会话",
+            lambda: qq.require_qq_launch_allowed(self.win, self.page),
+        ):
+            raise icnet.SearchCancelled("已停止打开供应商 QQ 会话")
+
+    def wait_for_desktop(self, step, check):
+        """保留当前供应商及操作步骤，等待期间只检查桌面，不处理其他会话。"""
+        last_reason = None
+        try:
+            while not self.stop_requested():
+                try:
+                    check()
+                except qq.DesktopDeferred as error:
+                    reason = f"等待{step}。{error}"
+                    if reason != last_reason:
+                        log(reason)
+                        show_qq_wait(reason)
+                        last_reason = reason
+                    self.idle(1, poll=False)
+                else:
+                    if last_reason:
+                        log(f"  继续{step}")
+                    return True
+            return False
+        finally:
+            if last_reason:
+                show_qq_wait(None)
+
     def _await_qq_launch(self, company: str, *, launch, dedicated: bool, direct: bool = False) -> str:
         jump = None
         name = None
         before = None
+        first_click = True
 
         def check_refusal():
             if message := icnet.qq_launch_error(jump):
                 raise icnet.TemporarySessionRefused(message)
 
         def before_launch():
-            if not dedicated:
+            nonlocal first_click, before
+            if self.stop_requested():
+                raise icnet.SearchCancelled("已停止打开供应商 QQ 会话")
+            if not isolation.ENABLED:
+                self.wait_for_web_launch(company)
+            elif not dedicated:
                 qq.require_assisted_foreground(self.win)
-            elif direct and self.stop_requested():
-                raise qq.DesktopDeferred("工作机已暂停，未打开 QQ 会话")
+            if first_click:
+                before = qq.current_chat_name(self.win)
+                first_click = False
 
         try:
             before = qq.current_chat_name(self.win)
@@ -583,8 +623,19 @@ class Runner:
             raise icnet.QQLaunchFailed("QQ 没有打开新的会话（对方可能不支持临时会话，或 QQ 弹出了其他窗口）")
         return name
 
-    def inquire(self, t: Task, row: dict) -> bool:
-        """给一家供应商发询价（文字 + 名片）。成功返回 True。"""
+    def inquire(self, t: Task, row: dict) -> bool | None:
+        """给一家供应商询价。QQ 暂时失去前台时，在原供应商处等待并重新核验。"""
+        needs_qq_foreground = False
+        while True:
+            try:
+                return self._inquire_once(t, row, needs_qq_foreground)
+            except qq.QQForegroundRequired:
+                needs_qq_foreground = True
+                if not self.wait_for_desktop(f"在 QQ 继续处理「{row['company']}」的询价",
+                                             lambda: qq.require_assisted_foreground(self.win)):
+                    return None
+
+    def _inquire_once(self, t: Task, row: dict, needs_qq_foreground: bool) -> bool | None:
         uin = row.get("qqs", [{}])[0].get("uin") if row.get("qqs") else None
         if uin:
             with db.connect() as c:
@@ -593,14 +644,17 @@ class Runner:
             if duplicate:
                 log(f"  跳过 {row['company']}：同型号的这个 QQ 已联系或发送结果待核实")
                 return False
+        pending_chat = None
         sid = db.add_supplier(t.id, row)
         if sid is None:
             old = next((dict(s) for s in db.suppliers(t.id) if s["company"] == row["company"]), {})
             if old.get("status") not in {"waiting_desktop", "waiting_search"}:
                 return False
             sid = old["id"]
+            if not isolation.ENABLED and old["status"] == "waiting_desktop":
+                pending_chat = old.get("chat_name")
         try:
-            ready = self.wait_rate_limit(prefetch=True)
+            ready = self.wait_rate_limit(prefetch=not pending_chat)
         except icnet.NotLoggedIn as e:
             db.update_supplier(sid, status="waiting_search", error=str(e))
             raise
@@ -611,7 +665,16 @@ class Runner:
         name = None
         invoked = False
         try:
-            name = self.open_chat(t, row)
+            if pending_chat:
+                try:
+                    current = qq.current_chat_name(self.win)
+                except (qq.COMError, OSError, qq.win32gui.error):
+                    current = None
+                if current != pending_chat:
+                    raise qq.DesktopDeferred(f"请在 QQ 返回已打开的会话「{pending_chat}」，再继续核对供应商")
+                name = pending_chat
+            else:
+                name = self.open_chat(t, row)
             qq.wait_layout_stable(self.win)
             qq.verify_supplier(self.win, company, name)
             before_messages = qq.read_messages(self.win)
@@ -630,6 +693,8 @@ class Runner:
                 if self.stop_requested():
                     db.update_supplier(sid, status="skipped", chat_name=name, error="发送前收到停止请求")
                     return False
+                if needs_qq_foreground:
+                    qq.require_assisted_foreground(self.win)
                 dispatch.record_attempt(sid, "inquiry")
                 db.update_supplier(sid, status="sending", chat_name=name, attempted_at=time.time())
                 invoked = True
@@ -642,12 +707,15 @@ class Runner:
             raise
         except qq.DesktopDeferred as e:
             prior = db.supplier(sid)
-            db.update_supplier(sid, status="waiting_desktop", chat_name=name or prior.get("chat_name"), error=str(e)[:300])
-            if prior.get("error") != str(e)[:300]:
-                log(f"  暂停 {company}：{e}")
+            reason = f"会话已打开，等待继续处理。{e}" if name else str(e)
+            db.update_supplier(sid, status="waiting_desktop", chat_name=name or prior.get("chat_name"), error=reason[:300])
+            if prior.get("error") != reason[:300]:
+                log(f"  暂停 {company}：{reason}")
                 if isinstance(e, qq.EditorUnavailable):
                     incidents.record("uia_control_missing", "qq_controls", severity="warning", task_id=t.id,
                                      supplier_id=sid, extra={"control": "editor"})
+            if name and not isolation.ENABLED and isinstance(e, qq.QQForegroundRequired):
+                raise
             return None
         except SendUncertainError as e:
             db.update_supplier(sid, status="send_uncertain", chat_name=name, attempted_at=time.time(), error=str(e)[:300])
