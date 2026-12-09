@@ -40,15 +40,21 @@ class PortableRepairTests(unittest.TestCase):
         with zipfile.ZipFile(zip_path) as package:
             package.extractall(self.kit)
 
-    def install(self):
+    def run_script(self, *args, root=None):
         windows_ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         env = dict(os.environ, TEMP=str(self.path), TMP=str(self.path),
                    PSModuleAnalysisCachePath=str(self.path / "ps-module-cache"))
         return subprocess.run(
             [str(windows_ps), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             str(self.kit / "repair_portable.ps1"), "-Root", str(self.base)],
+             str(self.kit / "repair_portable.ps1"), "-Root", str(root or self.base), *args],
             cwd=self.path, env=env, capture_output=True, timeout=20,
         )
+
+    def install(self):
+        return self.run_script()
+
+    def diagnose(self, root=None):
+        return self.run_script("-Diagnose", "-WaitSeconds", "0", "-NoOpenReport", root=root)
 
     def read(self, path):
         return (self.base / path).read_bytes()
@@ -99,3 +105,45 @@ class PortableRepairTests(unittest.TestCase):
                 self.assertNotEqual(self.install().returncode, 0)
                 self.assertEqual(self.version(), "f81795a")
                 self.assertEqual(self.read("inquiry/qq.py"), b"old QQ")
+
+    def test_diagnostic_reports_unpatched_installation(self):
+        self.assertEqual(self.diagnose().returncode, 2)
+        report = json.loads(self.read("data/qq-readiness-report.json"))
+        self.assertEqual(report["readiness"], "repair_required")
+        self.assertEqual(self.version(), "f81795a")
+
+    def test_diagnostic_reports_busy_without_reading_the_running_task(self):
+        self.require_success()
+        (self.base / "data/qq-startup-wait.txt").write_text("sensitive marker text", encoding="utf-8")
+        with (self.base / "data/runner.lock").open("a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            result = self.diagnose()
+        self.assertEqual(result.returncode, 2, result.stdout)
+        raw = self.read("data/qq-readiness-report.json")
+        self.assertNotIn(b"sensitive marker text", raw)
+        report = json.loads(raw)
+        self.assertEqual(report["readiness"], "runner_busy")
+        self.assertIs(report["startup_wait_marker_present"], True)
+
+    def test_open_workbench_does_not_block_diagnostic_from_data_subfolder(self):
+        self.require_success()
+        report_path = self.base / "data/qq-readiness-report.json"
+        report_path.write_text('{"readiness":"stale"}', encoding="utf-8")
+        with (self.base / "data/ui_server.lock").open("a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            result = self.diagnose(root=self.base / "data")
+        # 夹具的 python.exe 无法启动，仍须留下本次诊断状态及文件位置。
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"qq-readiness-report.json", result.stdout)
+        self.assertEqual(json.loads(report_path.read_bytes())["readiness"], "diagnostic_incomplete")
+
+    def test_diagnostic_zip_exposes_only_the_diagnostic_launcher(self):
+        with patch.object(repair, "ROOT", self.src):
+            zip_path = repair.build(self.path / "diagnostic.zip", "1234abc",
+                                    ["inquiry/qq.py", "inquiry/qq_diagnostics.py"], [self.base],
+                                    diagnostics_only=True)
+        with zipfile.ZipFile(zip_path) as package:
+            launchers = [name for name in package.namelist() if name.endswith(".cmd")]
+        self.assertEqual(launchers, ["QQ只读检查.cmd"])

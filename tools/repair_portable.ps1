@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [string]$Root,
-    [switch]$Diagnose
+    [switch]$Diagnose,
+    [ValidateRange(0, 60)][int]$WaitSeconds = 12,
+    [switch]$NoOpenReport
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,7 +44,7 @@ function Get-Digest([string]$Path) {
     return $null
 }
 
-function Lock-AppFile([string]$Path) {
+function Lock-AppFile([string]$Path, [switch]$AllowBusy) {
     $handle = [IO.File]::Open($Path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
         [IO.FileShare]::ReadWrite)
     try {
@@ -50,7 +52,39 @@ function Lock-AppFile([string]$Path) {
         return $handle
     } catch [IO.IOException] {
         $handle.Dispose()
+        if ($AllowBusy) { return }
         throw '旧询价程序仍在运行。请先在工作台安全停止，关闭旧后台窗口，再双击修复。'
+    }
+}
+
+function Write-DiagnosticStatus([string]$ReportPath, [string]$Readiness, [string]$Version, [bool]$WaitingForQQ = $false) {
+    $status = [ordered]@{
+        schema_version = 1
+        readiness = $Readiness
+        portable_version = $Version
+        startup_wait_marker_present = $WaitingForQQ
+    }
+    $tempPath = $ReportPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tempPath, ($status | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($ReportPath)) {
+            [IO.File]::Replace($tempPath, $ReportPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tempPath, $ReportPath)
+        }
+    } finally {
+        [IO.File]::Delete($tempPath)
+    }
+}
+
+function Show-DiagnosticReport([string]$ReportPath, [switch]$Open) {
+    Write-Host "请发送这个文件：$ReportPath"
+    if ($Open) {
+        try {
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList ('/select,"{0}"' -f $ReportPath) -ErrorAction Stop
+        } catch {
+            Write-Host '可将上方完整路径复制到文件资源管理器中。'
+        }
     }
 }
 
@@ -152,6 +186,12 @@ try {
         throw '请选择本机上已解压的询价系统文件夹。'
     }
     Assert-PlainPath $target
+    if ($Diagnose -and (Split-Path -Path $target -Leaf) -eq 'data') {
+        $parent = Split-Path -LiteralPath $target
+        if (Test-Path -LiteralPath (Get-PlainChild $parent 'portable.json') -PathType Leaf) {
+            $target = $parent
+        }
+    }
     $markerPath = Get-PlainChild $target 'portable.json'
     $python = Get-PlainChild $target 'runtime/python.exe'
     $launcher = Get-PlainChild $target '启动询价系统.bat'
@@ -172,13 +212,39 @@ try {
     }
     $alreadyInstalled = $marker.version -ceq $manifest.version
     $baseline = $manifest.baselines.PSObject.Properties[$marker.version]
-    if (-not $alreadyInstalled -and (-not $baseline -or $Diagnose)) {
-        throw "当前单机版 $($marker.version) 与此次操作不匹配。请确认程序版本或先完成修复。"
+    if (-not $alreadyInstalled -and -not $baseline) {
+        throw "当前单机版 $($marker.version) 与此次操作不匹配。请确认程序版本。"
     }
     $data = Get-PlainChild $target 'data'
     New-Item -ItemType Directory -Path $data -Force | Out-Null
-    foreach ($lockName in @('ui_server.lock', 'runner.lock')) {
-        $locks.Add((Lock-AppFile (Get-PlainChild $data $lockName)))
+    if ($Diagnose) {
+        $diagnosticLock = Lock-AppFile (Get-PlainChild $data 'qq-readiness-report.lock') -AllowBusy
+        if (-not $diagnosticLock) {
+            throw 'QQ 只读检查已在运行，请回到先前的检查窗口。'
+        }
+        $locks.Add($diagnosticLock)
+        $reportPath = Get-PlainChild $data 'qq-readiness-report.json'
+        if (-not $alreadyInstalled) {
+            Write-DiagnosticStatus $reportPath 'repair_required' $marker.version
+            Write-Host '当前目录仍是原版。请先运行「修复单机版」，再做 QQ 只读检查。'
+            Show-DiagnosticReport $reportPath -Open:(-not $NoOpenReport)
+            exit 2
+        }
+        $runnerLock = Lock-AppFile (Get-PlainChild $data 'runner.lock') -AllowBusy
+        if (-not $runnerLock) {
+            $waitingForQQ = Test-Path -LiteralPath (Get-PlainChild $data 'qq-startup-wait.txt') -PathType Leaf
+            Write-DiagnosticStatus $reportPath 'runner_busy' $marker.version $waitingForQQ
+            Write-Host '有任务正在运行，已保存当前状态。要检查 QQ 控件，请先在工作台点「安全停止」，任务结束后重新运行本检查。'
+            Show-DiagnosticReport $reportPath
+            exit 2
+        }
+        $locks.Add($runnerLock)
+        Write-DiagnosticStatus $reportPath 'diagnostic_incomplete' $marker.version
+        Write-Host "报告位置：$reportPath"
+    } else {
+        foreach ($lockName in @('ui_server.lock', 'runner.lock')) {
+            $locks.Add((Lock-AppFile (Get-PlainChild $data $lockName)))
+        }
     }
     $updates = foreach ($record in $manifest.files.PSObject.Properties) {
         $name = $record.Name
@@ -216,11 +282,13 @@ try {
             $env:PYTHONPATH = $null
             $env:PYTHONNOUSERSITE = '1'
             $env:PYTHONIOENCODING = 'utf-8'
-            & $python -B -m inquiry.qq_diagnostics
-            exit $LASTEXITCODE
+            & $python -B -m inquiry.qq_diagnostics --wait-seconds $WaitSeconds
+            $result = $LASTEXITCODE
         } finally {
             Pop-Location
         }
+        Show-DiagnosticReport $reportPath -Open:(-not $NoOpenReport)
+        exit $result
     }
     if ($alreadyInstalled) {
         Write-Host "修复 $($manifest.version) 已安装，文件校验通过。"
@@ -230,6 +298,9 @@ try {
     }
 } catch {
     Write-Host "操作未完成：$($_.Exception.Message)" -ForegroundColor Red
+    if ($reportPath -and (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+        Show-DiagnosticReport $reportPath
+    }
     exit 1
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
