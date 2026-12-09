@@ -28,13 +28,10 @@ from inquiry.runtime import configure_runtime  # noqa: E402
 
 configure_runtime()
 
-import win32gui  # noqa: E402
-import win32process  # noqa: E402
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory  # noqa: E402
 
-from inquiry import browser, db, icnet, incidents, report, workbench, analysis, observer  # noqa: E402
-from inquiry.qq import exe_of  # noqa: E402
-from inquiry.runner import render_message  # noqa: E402
+from inquiry import browser, db, icnet, incidents, qq, report, workbench, analysis, observer  # noqa: E402
+from inquiry.runner import QQ_STARTUP_WAIT, UI_CHILD_ENV, render_message  # noqa: E402
 from inquiry.settings import DATA_DIR  # noqa: E402
 from ui import service  # noqa: E402
 
@@ -161,9 +158,15 @@ def run_state() -> dict:
     state = {"running": running, "kind": RUN["kind"] if running else None, "label": RUN["label"] if running else None,
              "started": RUN["started"] if running else None, "stopping": STOP_FILE.exists()}
     if running:
+        startup_wait = ""
+        if RUN["proc"] is not None:
+            try:
+                startup_wait = QQ_STARTUP_WAIT.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
         with db.connect() as c:
             waiting = c.execute("SELECT s.error FROM supplier s JOIN task t ON t.id=s.task_id WHERE s.status='waiting_desktop' AND t.status='running' ORDER BY s.id DESC LIMIT 1").fetchone()
-        state["waiting_reason"] = waiting[0] if waiting else None
+        state["waiting_reason"] = startup_wait or (waiting[0] if waiting else None)
     if not running and RUN.get("last_exit") not in (None, 0):
         tail = RUN_OUT.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-8:] if RUN_OUT.exists() else []
         state["last_error"] = "\n".join(tail) or f"询价进程异常退出，退出码 {RUN['last_exit']}"
@@ -185,7 +188,9 @@ def spawn(args: list[str], kind: str, label: str, module=None):
         if run_state()["running"]:
             raise ValueError("已有任务在执行，请稍后再试")
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        QQ_STARTUP_WAIT.unlink(missing_ok=True)
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+        env[UI_CHILD_ENV] = "1"
         with open(RUN_OUT, "w", encoding="utf-8") as out:
             entry = ["-m", module] if module else ["main.py"]
             RUN.update(proc=subprocess.Popen([str(PY), "-B", *entry, *args], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, env=env,
@@ -219,24 +224,6 @@ def protect_local_actions():
             return jsonify(error="仅允许从本系统页面操作"), 403
 
 
-def qq_status() -> dict:
-    """只用窗口枚举判断 QQ 主窗口在不在（不碰 QQ 界面，避免和正在运行的询价程序抢）。"""
-    found = []
-
-    def cb(hwnd, _):
-        if win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1" and win32gui.GetWindowText(hwnd) == "QQ" \
-                and win32gui.IsWindowVisible(hwnd):
-            l, t, r, b = win32gui.GetWindowPlacement(hwnd)[4] if win32gui.IsIconic(hwnd) else win32gui.GetWindowRect(hwnd)
-            if r - l >= 400 and b - t >= 300:
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if exe_of(pid).lower().endswith("\\qq.exe"):
-                    found.append(hwnd)
-        return True
-
-    win32gui.EnumWindows(cb, None)
-    return {"ok": bool(found), "text": "已打开" if found else "未找到主窗口"}
-
-
 def browser_status() -> dict:
     from inquiry.site_capture import inspect_browser
     return inspect_browser()[0]
@@ -247,7 +234,7 @@ def env_status() -> dict:
     key = settings_mod.DEEPSEEK_API_KEY
     card = card_path()
     return {
-        "qq": qq_status(),
+        "qq": qq.main_window_status(),
         "browser": browser_status(),
         "deepseek": {"ok": bool(key), "text": "已配置" if key else "未配置密钥"},
         "card": {"ok": card is not None, "text": "已设置" if card is not None else "未设置"},

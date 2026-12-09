@@ -158,8 +158,8 @@ function renderDashboard(force = false) {
   const hero = run.running
     ? `<div class="hero fade">
         <div class="hero-icon">${icon("spark", 28)}</div>
-        <div><h2>${run.stopping ? "正在安全停止…" : { run: "正在询价", collect: "正在补收回复", reply: "正在发送回复", "dry-run": "正在试运行" }[run.kind] || "运行中"}：${esc(run.label || "")}</h2>
-        <p>${run.stopping ? "处理完手头这一家就会停下，并生成报告" : "有新回复会自动读取并交给 DeepSeek 解析。后台模式不抢焦点；需要 QQ 前台协助的步骤会暂停并保留进度。"}</p></div>
+        <div><h2>${run.stopping ? "正在安全停止…" : run.waiting_reason ? "等待 QQ 协助" : { run: "正在询价", collect: "正在补收回复", reply: "正在发送回复", "dry-run": "正在试运行" }[run.kind] || "运行中"}：${esc(run.label || "")}</h2>
+        <p>${run.stopping ? "处理完当前步骤后停止" : esc(run.waiting_reason || "如需补收回复，请在发送后点击「收集回复」。")}</p></div>
         <div class="spacer"></div>
         <a class="btn btn-light" href="#/log">${icon("terminal")}查看日志</a>
         <button class="btn btn-light" id="btnStop" ${run.stopping ? "disabled" : ""}>${icon("stop")}安全停止</button>
@@ -222,10 +222,7 @@ function taskRow(t) {
 function bindCommon() {
   document.querySelectorAll("[data-href]").forEach((el) => el.addEventListener("click", () => (location.hash = el.dataset.href)));
   const stop = $("#btnStop");
-  if (stop) stop.onclick = async () => {
-    if (!confirm("安全停止：程序会做完手头这一家再停，并用已收到的报价生成报告。确定吗？")) return;
-    try { await api("/api/stop", { json: {} }); toast("已发出停止请求"); refreshOverview(); } catch (e) { toast(e.message, "bad"); }
-  };
+  if (stop) stop.onclick = stopCurrentRun;
   const br = $("#btnBrowser");
   if (br) br.onclick = async () => {
     try { await api("/api/browser/open", { json: {} }); toast("已打开专用浏览器，请在里面扫码登录 IC交易网"); } catch (e) { toast(e.message, "bad"); }
@@ -236,6 +233,11 @@ function bindCommon() {
     try { const r = await api("/api/deepseek/test", { json: {} }); toast(`DeepSeek 连接正常，可用模型：${r.models.join("、")}`); } catch (e) { toast(e.message, "bad"); }
     ds.disabled = false;
   };
+}
+
+async function stopCurrentRun() {
+  if (!confirm("安全停止当前运行？")) return;
+  try { await api("/api/stop", { json: {} }); toast("已发出停止请求"); refreshOverview(); } catch (e) { toast(e.message, "bad"); }
 }
 
 // ---------- 新建询价 ----------
@@ -381,9 +383,10 @@ function updateNewPageState() {
   const dedicated = ov.runtime?.dedicated_worker === true;
   const siteLocation = dedicated ? "第二台" : "本机";
   const verifying = e.browser.code === "verification";
+  const qqHint = e.qq.code === "minimized" ? "请还原 QQ 主窗口并切到「消息」页" : "请先登录 QQ 并打开「消息」页";
   $("#newLoginAction").hidden = dedicated || e.browser.ok || verifying || ov.run.running;
   const item = (ok, text, hint) => `<div class="row"><span style="color:${ok ? "#22c55e" : "#ef4444"}">${icon(ok ? "check" : "x")}</span><div><div>${text}</div>${!ok && hint ? `<div class="small muted">${hint}</div>` : ""}</div></div>`;
-  list.innerHTML = item(e.qq.ok, "QQ 主窗口已打开", "请先登录 QQ 并打开主窗口")
+  list.innerHTML = item(e.qq.ok, "QQ 主窗口已打开", qqHint)
     + item(e.browser.ok, "IC交易网", verifying ? `请在${siteLocation}的专用浏览器完成网站校验` : `请在${siteLocation}的专用浏览器登录 IC交易网`)
     + item(e.deepseek.ok, "DeepSeek 已配置", "请在「设置」页填写 DeepSeek 密钥")
     + item(dedicated || !ov.run.running, dedicated ? "任务由第二台依次自动执行" : "没有其他询价在运行", "请等当前运行结束，或先安全停止")
@@ -391,7 +394,9 @@ function updateNewPageState() {
   let blocked = "";
   if (!dedicated && ov.run.running) blocked = "当前有任务在运行，请等它结束，或到工作台安全停止。";
   else if (!S.dryRun && !ov.runtime?.allow_send) blocked = "实发暂未开启。可以勾选「试运行」先搜索。";
-  else if (!S.dryRun && !e.qq.ok) blocked = `请在${siteLocation}登录 QQ 并打开主窗口后再开始。`;
+  else if (!S.dryRun && !e.qq.ok) blocked = e.qq.code === "minimized"
+    ? `请先在${siteLocation}还原 QQ 主窗口并打开「消息」页。`
+    : `请在${siteLocation}登录 QQ 并打开「消息」页后再开始。`;
   const reason = $("#startBlockReason");
   reason.textContent = blocked;
   reason.hidden = !blocked;
@@ -560,7 +565,10 @@ async function renderLog() {
       <div class="card-h"><h3>运行日志</h3><span class="small muted">实时显示，每条询价、回复和解析结果都在这里</span><div class="spacer"></div>
         <label class="switch small"><input type="checkbox" id="autoScroll" ${S.log.auto ? "checked" : ""}><i></i>自动滚动</label>
         <button class="btn btn-sm" id="btnLogDir">${icon("folder", 15)}打开日志文件夹</button></div>
-      <div class="card-b"><div id="logTrial" hidden><div class="notice row wrap" style="margin-bottom:12px">
+      <div class="card-b"><div id="logWaiting" hidden><div class="notice row wrap" style="margin-bottom:12px">
+          <div role="status"><b id="logWaitingTitle"></b><div class="small" id="logWaitingDetail"></div></div>
+          <button class="btn btn-sm" id="btnLogStop">安全停止</button>
+        </div></div><div id="logTrial" hidden><div class="notice row wrap" style="margin-bottom:12px">
           <div role="status"><b id="logTrialTitle"></b><div class="small" id="logTrialDetail"></div></div>
           <span id="logTrialResults" hidden><button class="btn btn-sm" id="btnTrialTasks">查看试运行记录</button></span>
         </div></div><div id="logRunError" role="alert" hidden><b>询价进程异常退出</b><p class="small mono" style="white-space:pre-wrap" id="logRunErrorDetail"></p></div>
@@ -568,6 +576,7 @@ async function renderLog() {
     </div>`;
   $("#autoScroll").onchange = (e) => (S.log.auto = e.target.checked);
   $("#btnLogDir").onclick = () => api("/api/open-folder", { json: { which: "logs" } }).catch((e) => toast(e.message, "bad"));
+  $("#btnLogStop").onclick = stopCurrentRun;
   $("#btnTrialTasks").onclick = () => { S.showDry = true; location.hash = "#/tasks"; };
   updateLogRunState();
   await pollLog();
@@ -581,6 +590,11 @@ function updateLogRunState() {
   banner.hidden = !error;
   $("#logRunErrorDetail").textContent = error || "";
   const standalone = !S.ov?.runtime?.dedicated_worker && !S.ov?.runtime?.virtual_machine;
+  const waiting = standalone && run?.running && run.waiting_reason;
+  $("#logWaiting").hidden = !waiting;
+  $("#logWaitingTitle").textContent = run?.stopping ? "正在安全停止" : "等待 QQ 协助";
+  $("#logWaitingDetail").textContent = waiting ? run.waiting_reason : "";
+  $("#btnLogStop").disabled = !!run?.stopping;
   const searching = run?.running && run.kind === "dry-run";
   const ended = run?.dry_run_ended === true;
   $("#logTrial").hidden = !standalone || !(searching || ended);

@@ -68,6 +68,33 @@ class IsolatedTest(unittest.TestCase):
         return runner, task, sid, row
 
 
+class StartupWaitTests(IsolatedTest):
+    def test_run_state_reports_waiting_before_task_creation_and_clears_on_resume(self):
+        wait_file = self.path / "qq-startup-wait.txt"
+        reason = "请把 QQ 主窗口切到前台"
+        proc = Mock()
+        proc.poll.return_value = None
+        run = {"proc": proc, "kind": "run", "label": "测试", "started": 1}
+        runner = Runner([])
+        window = object()
+
+        def observe_wait(*args, **kwargs):
+            self.assertEqual(server.run_state()["waiting_reason"], reason)
+            with db.connect() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM task").fetchone()[0], 0)
+
+        with patch.dict(os.environ, {server.UI_CHILD_ENV: "1"}), \
+             patch("inquiry.runner.QQ_STARTUP_WAIT", wait_file), \
+             patch.object(server, "QQ_STARTUP_WAIT", wait_file), \
+             patch.object(server, "RUN", run), \
+             patch.object(qq, "ready_main_window", side_effect=[qq.DesktopDeferred(reason), window]), \
+             patch.object(runner, "idle", side_effect=observe_wait):
+            self.assertTrue(runner.wait_for_qq())
+            self.assertIs(runner.win, window)
+            self.assertIsNone(server.run_state()["waiting_reason"])
+        self.assertFalse(wait_file.exists())
+
+
 class IdentityTests(IsolatedTest):
     def test_nickname_requires_complete_core(self):
         self.assertTrue(name_matches("深圳恒佳达电子有限公司", "恒佳达-张小姐"))

@@ -168,9 +168,17 @@ def main():
                         page.wait_for_url("**/#/tasks")
                         expect(page.locator("#showDry")).to_be_checked()
                     page.goto(base + "#/log")
+                    with patch.object(server, "run_state", return_value={"running": True, "kind": "run",
+                                                                        "stopping": False,
+                                                                        "waiting_reason": "请把 QQ 主窗口切到前台"}):
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logWaitingTitle")).to_have_text("等待 QQ 协助")
+                        expect(page.locator("#logWaitingDetail")).to_have_text("请把 QQ 主窗口切到前台")
+                        expect(page.locator("#btnLogStop")).to_be_enabled()
                     with patch.object(server, "run_state", return_value={"running": False, "stopping": False,
                                                                         "last_error": "模拟错误：无法启动专用 Edge"}):
                         page.evaluate("refreshOverview()")
+                        expect(page.locator("#logWaiting")).to_be_hidden()
                         expect(page.locator("#logTrial")).to_be_hidden()
                         expect(page.locator("#logRunError")).to_be_visible()
                         expect(page.locator("#logRunErrorDetail")).to_have_text("模拟错误：无法启动专用 Edge")

@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import signal
@@ -21,6 +22,8 @@ from .settings import DATA_DIR, ROOT, SETTINGS
 
 LOG_DIR = DATA_DIR / "logs"
 STOP_FILE = DATA_DIR / "stop.flag"
+QQ_STARTUP_WAIT = DATA_DIR / "qq-startup-wait.txt"
+UI_CHILD_ENV = "TIANXIN_UI_CHILD"
 POLL_SECONDS = 8
 FULL_READ_SECONDS = 3 * 60
 MAX_READ_RETRY_SECONDS = 15 * 60
@@ -105,20 +108,37 @@ class Runner:
         self.page = None
         self.win = None
         self._stop = False
-        self.paused = False
 
     def wait_for_qq(self):
         """等待用户恢复 QQ；不主动恢复、前置或点击窗口。"""
-        while not self.stop_requested():
-            try:
-                self.win = qq.ready_main_window()
-                return True
-            except qq.DesktopDeferred as e:
-                if not self.paused:
-                    log(str(e))
-                    self.paused = True
-                self.idle(5, poll=False)
-        return False
+        last_reason = None
+        report_wait = os.environ.get(UI_CHILD_ENV) == "1"
+        try:
+            while not self.stop_requested():
+                try:
+                    self.win = qq.ready_main_window()
+                except qq.DesktopDeferred as error:
+                    reason = str(error)
+                    if reason != last_reason:
+                        log(f"等待 QQ 就绪，尚未开始本轮操作：{reason}")
+                        last_reason = reason
+                        if report_wait:
+                            try:
+                                QQ_STARTUP_WAIT.write_text(reason, encoding="utf-8")
+                            except OSError:
+                                pass  # 日志仍保留等待原因。
+                    self.idle(5, poll=False)
+                else:
+                    if last_reason:
+                        log("已读到 QQ 会话列表，继续本轮操作")
+                    return True
+            return False
+        finally:
+            if report_wait and last_reason:
+                try:
+                    QQ_STARTUP_WAIT.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ---------- 安全停止 ----------
     def stop_requested(self) -> bool:
@@ -529,7 +549,7 @@ class Runner:
                     log("  已确认专用浏览器的腾讯 QQ 唤起许可")
             known = origin in self.ok_origins
             if not known:
-                log(f"  如果浏览器弹出“打开QQ”的确认框（来自 {origin}）：请先勾选“始终允许”，再点“打开”")
+                log(f"  如果浏览器弹出“打开 QQ”的确认框（来自 {origin}），请点击“打开”")
             t0 = time.time()
             timeout = 8 if direct else (20 if known else 90)
             name = qq.wait_chat_change(self.win, before, timeout=timeout, cancelled=self.stop_requested,
