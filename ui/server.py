@@ -166,7 +166,7 @@ def run_state() -> dict:
         state["waiting_reason"] = waiting[0] if waiting else None
     if not running and RUN.get("last_exit") not in (None, 0):
         tail = RUN_OUT.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-8:] if RUN_OUT.exists() else []
-        state["last_error"] = "\n".join(tail)
+        state["last_error"] = "\n".join(tail) or f"询价进程异常退出，退出码 {RUN['last_exit']}"
     return state
 
 
