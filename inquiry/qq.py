@@ -1,10 +1,11 @@
 """操作桌面版 QQ（QQNT，Electron）：通过 Windows UI Automation 读取界面、发送消息。
 
-QQNT 的网页内容默认不对外暴露控件树；第一次有 UIA 客户端访问时会自动打开，所以先 warm_up() 再读。
-控件靠网页里的 class 名定位（UIA 的 ClassName 就是 HTML class）。
+QQNT 通过 Chromium 暴露控件。主窗口读不到时，可以从同一窗口的渲染控件读取。
+控件靠页面里的 class 名定位（UIA 的 ClassName 就是 HTML class）。
 """
 import random
 import time
+from dataclasses import dataclass
 
 from comtypes import COMError
 import uiautomation as auto
@@ -13,7 +14,7 @@ import win32con
 import win32gui
 import win32process
 
-from . import incidents
+from . import incidents, qq_accessibility
 from .history import HistoryReadError, read_history
 from .identity import SendUncertainError, SupplierIdentityError, identity_error
 from .runtime import DATA_DIR
@@ -27,7 +28,7 @@ _WINDOW_STATUS = {
     "minimized": "QQ 主窗口已最小化。请从任务栏恢复 QQ 窗口。",
     "needs_foreground": "已检测到 QQ，但暂时读不到界面。请把 QQ 主窗口切到前台并打开「消息」页。",
     "messages_unavailable": "已打开 QQ，但未读到会话列表。请切到「消息」页，并检查 QQ 是否有弹窗。",
-    "controls_unavailable": "QQ 在前台，但界面暂时无法读取。请检查 QQ 弹窗并确认已进入「消息」页。",
+    "controls_unavailable": "QQ 在前台，但未提供可读的会话控件。请检查弹窗和「消息」页；若持续出现，可运行修复包中的 QQ 检测。",
 }
 
 
@@ -45,6 +46,23 @@ class MainWindowUnavailable(DesktopDeferred):
     def __init__(self, code):
         self.code = code
         super().__init__(_WINDOW_STATUS[code])
+
+
+@dataclass(frozen=True)
+class _QQWindow:
+    """用已核验主窗口做桌面操作，用其渲染子窗口读取控件。"""
+    hwnd: int
+    content: auto.Control
+
+    @property
+    def NativeWindowHandle(self):
+        return self.hwnd
+
+    def Control(self, **kwargs):
+        return self.content.Control(**kwargs)
+
+    def DocumentControl(self, **kwargs):
+        return self.content.DocumentControl(**kwargs)
 
 
 def require_assisted_foreground(win):
@@ -103,7 +121,34 @@ def main_window_status() -> dict:
     return {"ok": False, "code": code, "text": "主窗口已最小化" if found else "未找到主窗口"}
 
 
-def _probe_main_window():
+def _uia_control(hwnd):
+    try:
+        return auto.ControlFromHandle(hwnd)
+    except (COMError, OSError, win32gui.error):
+        # 窗口存在时，Windows 仍可能暂时无法提供控件。
+        return None
+
+
+def _has_conversation_list(control):
+    try:
+        return control is not None and find(control, "recent-contact-list") is not None
+    except (COMError, OSError, win32gui.error):
+        return False
+
+
+def _readable_qq_window(hwnd, *, use_renderer):
+    primary = _uia_control(hwnd)
+    if _has_conversation_list(primary):
+        return primary, primary
+    if use_renderer:
+        for child in qq_accessibility.renderer_handles(hwnd):
+            content = _uia_control(child)
+            if _has_conversation_list(content):
+                return _QQWindow(hwnd, content), primary
+    return None, primary
+
+
+def _probe_main_window(allow_recovery=False):
     """读取会话列表，仅在独立执行环境允许恢复最小化窗口。"""
     from . import isolation
 
@@ -113,26 +158,28 @@ def _probe_main_window():
 
     checked = set()
     loaded = set()
+    use_renderer = not isolation.ENABLED
     for hwnd, minimized in found:
         if minimized:
             if not isolation.ENABLED or isolation.MANUAL.is_set() or isolation.DRAINING.is_set():
                 continue
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         checked.add(hwnd)
+        ready, primary = _readable_qq_window(hwnd, use_renderer=use_renderer)
+        if ready is not None:
+            return ready, "ready"
         try:
-            win = auto.ControlFromHandle(hwnd)
-            if win is None:
-                continue
-            # 会话列表本身已可读时，无需依赖不同 QQ 版本的文档根节点。
-            if find(win, "recent-contact-list") is not None:
-                return win, "ready"
-            if warm_up(win, 3):
+            if primary is not None and warm_up(primary, 3):
                 loaded.add(hwnd)
-                if find(win, "recent-contact-list") is not None:
-                    return win, "ready"
+                if _has_conversation_list(primary):
+                    return primary, "ready"
         except (COMError, OSError, win32gui.error):
-            # 显示窗仍在时，Windows 也可能暂时无法提供控件。
-            continue
+            pass
+        if allow_recovery and use_renderer and hwnd == win32gui.GetForegroundWindow():
+            if qq_accessibility.request_accessibility(hwnd):
+                ready, _ = _readable_qq_window(hwnd, use_renderer=True)
+                if ready is not None:
+                    return ready, "ready"
     if not checked:
         return None, "minimized"
     foreground = win32gui.GetForegroundWindow()
@@ -173,7 +220,7 @@ def warm_up(win, timeout: float = 6.0) -> bool:
 
 
 def ready_main_window():
-    win, code = _probe_main_window()
+    win, code = _probe_main_window(allow_recovery=True)
     if win is None:
         raise MainWindowUnavailable(code)
     return win

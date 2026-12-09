@@ -33,6 +33,8 @@ class QQReadinessTests(unittest.TestCase):
         self.warm = self.enterContext(patch.object(qq, "warm_up", return_value=False))
         self.foreground = self.enterContext(patch.object(qq.win32gui, "GetForegroundWindow", return_value=456))
         self.restore = self.enterContext(patch.object(qq.win32gui, "ShowWindow"))
+        self.renderers = self.enterContext(patch.object(qq.qq_accessibility, "renderer_handles", return_value=()))
+        self.recovery = self.enterContext(patch.object(qq.qq_accessibility, "request_accessibility", return_value=False))
         self.enterContext(patch.object(isolation, "ENABLED", False))
 
     def assert_wait_reason(self, expected):
@@ -61,6 +63,7 @@ class QQReadinessTests(unittest.TestCase):
     def test_covering_qq_waits_until_user_brings_it_forward(self):
         self.assert_wait_reason("needs_foreground")
         self.warm.assert_called_once_with(self.win, 3)
+        self.recovery.assert_not_called()
 
         self.foreground.return_value = self.hwnd
         self.find.return_value = object()
@@ -89,6 +92,49 @@ class QQReadinessTests(unittest.TestCase):
         self.find.side_effect = [None, object()]
         self.assertIs(qq.ready_main_window(), self.win)
         self.warm.assert_called_once_with(self.win, 3)
+
+    def test_render_window_works_when_main_window_tree_is_unreadable(self):
+        renderer = Mock(NativeWindowHandle=321)
+        self.renderers.return_value = (321,)
+
+        def control(hwnd):
+            if hwnd == self.hwnd:
+                raise OSError("主窗口控件不可读")
+            return renderer
+
+        self.control.side_effect = control
+        self.find.side_effect = lambda surface, _name: object() if surface is renderer else None
+        ready = qq.ready_main_window()
+        self.assertEqual(ready.NativeWindowHandle, self.hwnd)
+        self.assertIs(ready.content, renderer)
+        ready.Control(searchDepth=3)
+        ready.DocumentControl(searchDepth=3)
+        renderer.Control.assert_called_once_with(searchDepth=3)
+        renderer.DocumentControl.assert_called_once_with(searchDepth=3)
+        self.recovery.assert_not_called()
+        self.restore.assert_not_called()
+
+    def test_native_recovery_rereads_controls_before_accepting_ready(self):
+        self.foreground.return_value = self.hwnd
+        self.recovery.return_value = True
+        self.find.side_effect = [None, object()]
+        self.assertIs(qq.ready_main_window(), self.win)
+        self.recovery.assert_called_once_with(self.hwnd)
+
+        self.find.side_effect = None
+        self.assert_wait_reason("controls_unavailable")
+
+    def test_passive_window_requests_no_native_wake_up(self):
+        self.foreground.return_value = self.hwnd
+        self.assertIsNone(qq.main_window())
+        self.recovery.assert_not_called()
+
+    def test_dedicated_worker_keeps_using_the_top_level_control(self):
+        self.foreground.return_value = self.hwnd
+        with patch.object(isolation, "ENABLED", True):
+            self.assert_wait_reason("controls_unavailable")
+        self.renderers.assert_not_called()
+        self.recovery.assert_not_called()
 
 
 if __name__ == "__main__":
