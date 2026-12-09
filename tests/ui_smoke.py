@@ -151,9 +151,24 @@ def main():
                     assert "--refresh-search" in spawn.call_args.args[0]
                     page.wait_for_url("**/#/log")
                     page.evaluate("delete crypto.randomUUID")
+                    with patch.object(server, "run_state", return_value={"running": True, "kind": "dry-run",
+                                                                        "stopping": False}):
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logTrialTitle")).to_have_text("正在试运行")
+                        expect(page.locator("#logTrialResults")).to_be_hidden()
+                    with patch.object(server, "run_state", return_value={"running": False, "dry_run_ended": True,
+                                                                        "stopping": False}):
+                        page.evaluate("refreshOverview()")
+                        expect(page.locator("#logTrialTitle")).to_have_text("试运行已结束")
+                        expect(page.locator("#logTrialDetail")).to_contain_text("发送 0 条")
+                        page.locator("#btnTrialTasks").click()
+                        page.wait_for_url("**/#/tasks")
+                        expect(page.locator("#showDry")).to_be_checked()
+                    page.goto(base + "#/log")
                     with patch.object(server, "run_state", return_value={"running": False, "stopping": False,
                                                                         "last_error": "模拟错误：无法启动专用 Edge"}):
                         page.evaluate("refreshOverview()")
+                        expect(page.locator("#logTrial")).to_be_hidden()
                         expect(page.locator("#logRunError")).to_be_visible()
                         expect(page.locator("#logRunErrorDetail")).to_have_text("模拟错误：无法启动专用 Edge")
                     page.goto(base + "#/settings")

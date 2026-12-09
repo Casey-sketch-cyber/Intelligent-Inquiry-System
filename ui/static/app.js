@@ -140,7 +140,7 @@ async function refreshOverview() {
   const h = location.hash || "#/";
   if (h === "#/" || h === "") renderDashboard();
   else if (h === "#/new") updateNewPageState();
-  else if (h === "#/log") updateLogRunError();
+  else if (h === "#/log") updateLogRunState();
   const task = h.match(/^#\/tasks\/(\d+)$/);
   if (task && wasRunning && !S.ov.run.running) renderTaskDetail(+task[1], true);
 }
@@ -547,7 +547,7 @@ function logLineHtml(line) {
   const m = line.match(/^(\[\d\d:\d\d:\d\d\])\s?(.*)$/);
   const time = m ? `<span class="time">${esc(m[1])}</span> ` : "";
   const body = m ? m[2] : line;
-  const cls = /✓|已凑齐|报告已生成/.test(body) ? "ok" : /✗|失败|Traceback|Error/.test(body) ? "bad" : /←/.test(body) ? "in" : /!|确认框|停止|暂停/.test(body) ? "warn" : "";
+  const cls = /✓|已凑齐|报告已生成|试运行已结束/.test(body) ? "ok" : /✗|失败|Traceback|Error/.test(body) ? "bad" : /←/.test(body) ? "in" : /!|确认框|停止|暂停/.test(body) ? "warn" : "";
   return `${time}<span class="${cls}">${esc(body)}</span>\n`;
 }
 
@@ -560,22 +560,33 @@ async function renderLog() {
       <div class="card-h"><h3>运行日志</h3><span class="small muted">实时显示，每条询价、回复和解析结果都在这里</span><div class="spacer"></div>
         <label class="switch small"><input type="checkbox" id="autoScroll" ${S.log.auto ? "checked" : ""}><i></i>自动滚动</label>
         <button class="btn btn-sm" id="btnLogDir">${icon("folder", 15)}打开日志文件夹</button></div>
-      <div class="card-b"><div id="logRunError" role="alert" hidden><b>询价进程异常退出</b><p class="small mono" style="white-space:pre-wrap" id="logRunErrorDetail"></p></div>
+      <div class="card-b"><div id="logTrial" hidden><div class="notice row wrap" style="margin-bottom:12px">
+          <div role="status"><b id="logTrialTitle"></b><div class="small" id="logTrialDetail"></div></div>
+          <span id="logTrialResults" hidden><button class="btn btn-sm" id="btnTrialTasks">查看试运行记录</button></span>
+        </div></div><div id="logRunError" role="alert" hidden><b>询价进程异常退出</b><p class="small mono" style="white-space:pre-wrap" id="logRunErrorDetail"></p></div>
         <div class="console" id="console"></div></div>
     </div>`;
   $("#autoScroll").onchange = (e) => (S.log.auto = e.target.checked);
   $("#btnLogDir").onclick = () => api("/api/open-folder", { json: { which: "logs" } }).catch((e) => toast(e.message, "bad"));
-  updateLogRunError();
+  $("#btnTrialTasks").onclick = () => { S.showDry = true; location.hash = "#/tasks"; };
+  updateLogRunState();
   await pollLog();
 }
 
-function updateLogRunError() {
+function updateLogRunState() {
   const banner = $("#logRunError");
   if (!banner) return;
   const run = S.ov?.run;
   const error = !run?.running && run?.last_error;
   banner.hidden = !error;
   $("#logRunErrorDetail").textContent = error || "";
+  const standalone = !S.ov?.runtime?.dedicated_worker && !S.ov?.runtime?.virtual_machine;
+  const searching = run?.running && run.kind === "dry-run";
+  const ended = run?.dry_run_ended === true;
+  $("#logTrial").hidden = !standalone || !(searching || ended);
+  $("#logTrialResults").hidden = !ended;
+  $("#logTrialTitle").textContent = ended ? (run.stopping ? "试运行已停止" : "试运行已结束") : "正在试运行";
+  $("#logTrialDetail").textContent = ended ? "本轮 QQ 询价发送 0 条。候选供应商见下方日志。" : "正在搜索候选供应商，本轮不会发送 QQ 询价。";
 }
 
 async function pollLog() {

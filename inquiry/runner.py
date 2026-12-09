@@ -226,16 +226,18 @@ class Runner:
                 self.next_search = None
                 if tabs is not None:
                     tabs.close_all()
-            if self._stop:
+            if self._stop and not self.dry_run:
                 log("已停止询价，用已有数据出报告")
             for t in self.tasks:
                 if not t.done:
                     db.finish_task(t.id, "stopped")
-            if self.dry_run:
-                return None
-            path = report.build([t.id for t in self.tasks])
-            log(f"报告已生成：{path}")
-            return path
+            if not self.dry_run:
+                path = report.build([t.id for t in self.tasks])
+                log(f"报告已生成：{path}")
+                return path
+        result = "已停止" if self._stop else "已结束"
+        log(f"试运行{result}。本轮仅搜索候选供应商，QQ 询价发送 0 条。")
+        return None
 
     def run_dry_searches(self, tabs):
         for t in self.tasks:
@@ -244,9 +246,13 @@ class Runner:
             self.load_candidates(tabs, t)
             if not t.pages_loaded and self.stop_requested():
                 break
-            log(f"[试运行] {t.part_no} 可询价供应商 {len(t.candidates)} 家：")
-            for r in list(t.candidates)[:20]:
+            candidates = list(t.candidates)
+            shown = candidates[:20]
+            log(f"[试运行] {t.part_no} 可询价供应商 {len(candidates)} 家：")
+            for r in shown:
                 log(f"    {r['company']} | 库存 {r['qty']} | 批号 {r['batch']} | 日期 {r['date']} | QQ {','.join(q['uin'] for q in r['qqs'])}")
+            if len(candidates) > len(shown):
+                log(f"{t.part_no} 共找到 {len(candidates)} 家候选，日志列出前 {len(shown)} 家。")
             db.finish_task(t.id, "dry-run")
             t.done = True
             tabs.close(t.part_no)
