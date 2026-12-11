@@ -21,6 +21,7 @@
 
 ## 待办
 
+- [ ] 待 Claude 评审议题请求 `docs/opinions/fast-stable-inquiry/REQUEST.md`：评估询价流程提速（含用户提出的“4 家 4 秒 / 1 秒一家”可行性与边界）、防客户误触高稳定性方案，以及可靠及时停止控制方案。
 - [ ] 按 `docs/TASKS.md` 依次完成 T01–T20（建议顺序：T01 → T05 → T02 → T06 → T03，其余按优先级）。
 - [ ] 单机交付方案已评审，结论见 `docs/standalone-delivery-review.md` 末尾。下一步：#16（含 T21）变基到 `main` 后合并，登记 T22–T26；由业务方确认评审结论中的 5 项。
 - [ ] T03 直开开启前：
@@ -38,6 +39,12 @@
 - IC交易网要求登录或验证码时需人工处理。不确定的发送保留待核实状态。
 
 ## 工作记录
+
+### 2026-12-10 · Antigravity · antigravity/request-fast-stable-inquiry
+
+- **完成**：按 `ai-workflow` 的 `independent-opinion` 规范新增议题请求 `docs/opinions/fast-stable-inquiry/REQUEST.md`，整理用户关于“询价快速发送（询问能否 4 家 4 秒 / 1 秒一家）、抗客户误触的高稳定性、以及停止控制即时可靠”的原话目标，并附上基于 `main@861dd59` 的客观代码与配置事实材料，供 Claude 评估与规划方案。
+- **未完成**：待 Claude 评审并给出可行性结论、方案拆解与需用户拍板的决策项；本 PR 不修改业务代码或既有红线。
+- **注意 / 坑**：`REQUEST.md` 严格保持中性，未写入任何 AI 的方案或倾向，以便后续按“先想、后看、再较真”独立思考；若涉及突破现有 `dispatch.rate_delay`（20 秒/条、60 条/小时）红线，需由 Claude 评估利弊后提请用户拍板。
 
 ### 2026-12-06 · Codex · 梳理客户单机版交付缺口
 
