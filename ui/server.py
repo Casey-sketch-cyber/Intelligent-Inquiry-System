@@ -78,8 +78,10 @@ SETTINGS_SCHEMA = [
     ("inquiry", "max_suppliers", int, "一个型号最多询价几家"),
     ("inquiry", "max_wait_minutes", float, "一个型号最多等多少分钟，到时间就用已有的报价出报告"),
     ("inquiry", "skip_recent_hours", float, "同一型号多少小时内问过的供应商不再重复问"),
-    ("pacing", "min_interval", float, "两条询价之间最短间隔（秒），太快容易被 QQ 风控"),
-    ("pacing", "max_interval", float, "两条询价之间最长间隔（秒）"),
+    ("pacing", "min_interval", float, "同一型号两条询价之间最短间隔（秒，至少 1），越快越容易被 QQ 风控"),
+    ("pacing", "max_interval", float, "同一型号两条询价之间最长间隔（秒）"),
+    ("pacing", "part_gap_min", float, "换下一个型号前最短间隔（秒）"),
+    ("pacing", "part_gap_max", float, "换下一个型号前最长间隔（秒）"),
     ("pacing", "max_per_hour", int, "每小时最多发几条"),
     ("pacing", "search_min_interval", float, "型号搜索和翻页的最短间隔（秒）"),
     ("pacing", "search_max_per_10min", int, "任意连续十分钟内最多搜索多少次"),
@@ -648,10 +650,13 @@ def put_settings():
     except (KeyError, IndexError, ValueError) as e:
         return jsonify(error=str(e) or "话术模板格式不正确"), 400
     p = current.get("pacing", {})
-    if p.get("min_interval", 0) > p.get("max_interval", 0):
+    if p.get("min_interval", 1) > p.get("max_interval", 3):
         return jsonify(error="最短间隔不能大于最长间隔"), 400
-    if float(p.get("min_interval", 20)) < 20 or int(p.get("max_per_hour", 60)) > 60:
-        return jsonify(error="发送间隔至少 20 秒，每小时最多 60 条；这不能保证第三方不触发风控"), 400
+    if p.get("part_gap_min", 8) > p.get("part_gap_max", 12):
+        return jsonify(error="换型号的最短间隔不能大于最长间隔"), 400
+    if (float(p.get("min_interval", 1)) < 1 or float(p.get("part_gap_min", 8)) < 1
+            or int(p.get("max_per_hour", 60)) > 60):
+        return jsonify(error="发送间隔至少 1 秒，每小时最多 60 条；这不能保证第三方不触发风控"), 400
     save_settings(current)
     return jsonify(ok=True)
 
