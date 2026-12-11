@@ -666,8 +666,10 @@ const FIELD_META = {
   "inquiry.max_suppliers": ["一个型号最多询价几家", "家"],
   "inquiry.max_wait_minutes": ["一个型号最多等多久", "分钟"],
   "inquiry.skip_recent_hours": ["多少小时内问过的供应商不再重复问", "小时"],
-  "pacing.min_interval": ["两条询价最短间隔", "秒"],
-  "pacing.max_interval": ["两条询价最长间隔", "秒"],
+  "pacing.min_interval": ["同型号两条询价最短间隔", "秒"],
+  "pacing.max_interval": ["同型号两条询价最长间隔", "秒"],
+  "pacing.part_gap_min": ["换型号最短间隔", "秒"],
+  "pacing.part_gap_max": ["换型号最长间隔", "秒"],
   "pacing.max_per_hour": ["每小时最多发几条", "条"],
   "filter.max_pages": ["最多翻几页搜索结果", "页"],
   "filter.search_cache_hours": ["搜索结果缓存时长（0 关闭）", "小时"],
@@ -708,8 +710,8 @@ async function renderSettings() {
         <div class="card-b grid g2">${["inquiry.target_quotes", "inquiry.first_batch", "inquiry.next_batch", "inquiry.wave_wait_minutes", "inquiry.max_suppliers", "inquiry.max_wait_minutes", "inquiry.skip_recent_hours"].map(num).join("")}</div>
       </div>
       <div class="card">
-        <div class="card-h"><h3>发送节奏</h3><span class="small muted">保守限速，无法保证不触发第三方风控</span></div>
-        <div class="card-b grid g2">${["pacing.min_interval", "pacing.max_interval", "pacing.max_per_hour"].map(num).join("")}</div>
+        <div class="card-h"><h3>发送节奏</h3><span class="small muted">间隔越短越容易触发 QQ 或网站风控，系统无法保证不被限制</span></div>
+        <div class="card-b grid g2">${["pacing.min_interval", "pacing.max_interval", "pacing.part_gap_min", "pacing.part_gap_max", "pacing.max_per_hour"].map(num).join("")}</div>
       </div>
       <div class="card">
         <div class="card-h"><h3>操作方式与供应商筛选</h3></div>

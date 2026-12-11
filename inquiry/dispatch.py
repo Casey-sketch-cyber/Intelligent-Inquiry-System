@@ -1,13 +1,33 @@
 """唯一 QQ 执行进程使用的发件箱；任何不确定的发送都不自动重试。"""
+import random
 import time
 
 from . import db, incidents, qq, workbench
 from .identity import SendUncertainError, SupplierIdentityError
 
 
+# 用户 2026-12-10 决定：每条间隔随机 1–3 秒，型号之间随机 8–12 秒（见 docs/DECISIONS.md）。
+# 下限防止配置成 0 连发；不承诺、也不能保证不触发第三方风控。
+MIN_INTERVAL_FLOOR = 1.0
+
+
+def _span(pacing, low_key, high_key, low, high):
+    lo = max(MIN_INTERVAL_FLOOR, float(pacing.get(low_key, low)))
+    return lo, max(lo, float(pacing.get(high_key, high)))
+
+
+def send_gap(pacing) -> float:
+    """同一型号相邻两条之间的随机间隔（秒）。"""
+    return random.uniform(*_span(pacing, "min_interval", "max_interval", 1, 3))
+
+
+def part_gap(pacing) -> float:
+    """换到下一个型号前，距上一条发送的随机间隔（秒）。"""
+    return random.uniform(*_span(pacing, "part_gap_min", "part_gap_max", 8, 12))
+
+
 def rate_delay(pacing):
-    # 这是保守的发送限制，不承诺或绕过第三方风控。
-    interval = max(20.0, float(pacing.get("min_interval", 20)))
+    interval = max(MIN_INTERVAL_FLOOR, float(pacing.get("min_interval", 1)))
     cap = min(60, max(1, int(pacing.get("max_per_hour", 60))))
     now = time.time()
     with db.connect() as c:
