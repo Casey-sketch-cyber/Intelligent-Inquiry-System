@@ -210,9 +210,9 @@ class WorkerStopTests(IsolatedTest):
         with patch.object(qq, "time", clock), patch.object(qq, "current_chat_name", return_value="会话"), \
                 patch.object(qq, "verify_supplier"), patch.object(qq, "wait_layout_stable"), \
                 patch.object(qq, "human_click", return_value=False), patch.object(qq, "find", return_value=button), \
-                patch.object(qq, "editor_of", return_value=None):
+                patch.object(qq, "editor_of", return_value=None), patch.object(qq, "_verify_draft"):
             with self.assertRaises(SendUncertainError):
-                qq._click_send(object(), "会话", "文字", "公司", cancelled=stopped.is_set)
+                qq._click_send(object(), "会话", "文字", "公司", expected_text="测试发送", cancelled=stopped.is_set)
         invoke.assert_called_once()
         self.assertGreater(clock.now, 0)
         self.assertLessEqual(clock.now, 5)
