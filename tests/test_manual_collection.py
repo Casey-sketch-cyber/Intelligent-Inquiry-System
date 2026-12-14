@@ -13,7 +13,7 @@ from ui import server
 class ManualCollectionTest(IsolatedTest):
     def setUp(self):
         super().setUp()
-        for obj,key,value in ((collection,'STATE_FILE',self.path/'collection.json'),(collection,'ACTIVITY',{'active':False}),
+        for obj,key,value in ((collection,'STATE_FILE',self.path/'collection.json'),
                               (isolation,'MANUAL',threading.Event()),(isolation,'DRAINING',threading.Event()),
                               (isolation,'ENABLED',True),(isolation,'MODE','worker')):
             p=patch.object(obj,key,value);p.start();self.addCleanup(p.stop)

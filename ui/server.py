@@ -19,6 +19,7 @@ import math
 import tomllib
 import urllib.request
 import uuid
+from functools import wraps
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +31,7 @@ configure_runtime()
 
 import win32gui  # noqa: E402
 import win32process  # noqa: E402
+import pywintypes  # noqa: E402
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory  # noqa: E402
 
 from inquiry import browser, db, icnet, incidents, report, workbench, analysis, observer  # noqa: E402
@@ -52,6 +54,7 @@ RUN_OUT = LOG_DIR / "ui_run.out"
 app = Flask(__name__, static_folder=str(Path(__file__).parent / "static"), static_url_path="/static")
 RUN = {"proc": None, "kind": None, "label": None, "started": None}
 SPAWN_LOCK = threading.RLock()
+STOP_TIMEOUT = 15
 
 
 @app.after_request
@@ -151,16 +154,103 @@ def lock_held() -> bool:
         return True
 
 
-def run_state() -> dict:
+def _clear_stop():
+    STOP_FILE.unlink(missing_ok=True)
+    STOP_FILE.with_suffix(".ack").unlink(missing_ok=True)
+
+
+def _finish_stop():
+    """只有旧执行器退出并拿到桌面锁后，才能核对在途消息、清除停止标志。"""
+    from inquiry import collection, dispatch, jobs
+    lease = service.acquire_lock(LOCK_FILE)
+    if lease is None:
+        return False
+    try:
+        uncertain = dispatch.recover_interrupted()
+        jobs.stop_pending(exited=True)
+        collection.request_pause(exited=True)
+        _clear_stop()
+        text = "已强制停止" if RUN.get("forced") else "已停止"
+        if uncertain:
+            text += "，最后一条发送结果待核实，请查看 QQ，系统不会自动重发"
+        RUN.update(stop_id=None, stop_result=text, last_exit=0)
+        return True
+    finally:
+        lease.close()
+
+
+def _watch_stop(stop_id, proc, deadline):
+    """不依赖网页轮询。旧请求的超时处理只能作用于当时的执行进程。"""
+    while RUN.get("stop_id") == stop_id:
+        try:
+            if proc is not None and proc.poll() is None:
+                if time.monotonic() >= deadline and not RUN.get("forced"):
+                    RUN["forced"] = True
+                    proc.kill()
+            elif not lock_held():
+                with SPAWN_LOCK:
+                    if RUN.get("stop_id") == stop_id:
+                        _poll_run()
+        except (OSError, pywintypes.error, db.sqlite3.Error):
+            RUN["forced"] = False
+            RUN["stop_result"] = "停止尚未完成，请检查工作机"
+        time.sleep(.1)
+
+
+def request_worker_stop():
+    from inquiry import collection, isolation, jobs
+    with SPAWN_LOCK:
+        if RUN.get("stop_id"):
+            return
+        if isolation.MANUAL.is_set() and RUN.get("stop_result") and not STOP_FILE.exists() and not _poll_run():
+            return
+        isolation.MANUAL.set()
+        stop_id = uuid.uuid4().hex
+        STOP_FILE.write_text(stop_id, encoding="utf-8")
+        RUN.update(stop_id=stop_id, forced=False, stop_result=None)
+        proc = RUN["proc"]
+        if proc is not None or lock_held():
+            threading.Thread(target=_watch_stop, args=(stop_id, proc, time.monotonic() + STOP_TIMEOUT),
+                             name="worker-stop", daemon=True).start()
+            collection.request_pause()
+            try:
+                jobs.stop_pending()
+            except db.sqlite3.OperationalError as exc:
+                # 在途写事务占用数据库，停止标志已生效，退出后统一结算。
+                if not db.is_lock_error(exc):
+                    raise
+        _poll_run()
+
+
+def _poll_run():
     proc = RUN["proc"]
     if proc is not None and proc.poll() is not None:
         code = proc.returncode
+        if code and RUN.get("collection_id") and not RUN.get("stop_id"):
+            from inquiry import collection
+            collection.recover(RUN["collection_id"])
         RUN.update(proc=None, last_exit=code, last_kind=RUN["kind"], last_label=RUN["label"])
-    running = lock_held() or (RUN["proc"] is not None and RUN["proc"].poll() is None)
-    state = {"running": running, "kind": RUN["kind"] if running else None, "label": RUN["label"] if running else None,
-             "started": RUN["started"] if running else None, "stopping": STOP_FILE.exists()}
+    running = RUN["proc"] is not None or lock_held()
+    if not running and RUN.get("stop_id"):
+        running = not _finish_stop()
+    return running
+
+
+def run_state() -> dict:
+    with SPAWN_LOCK:
+        running = _poll_run()
+        stopping = bool(RUN.get("stop_id")) or (running and STOP_FILE.exists())
+        state = {"running": running, "kind": RUN["kind"] if running else None, "label": RUN["label"] if running else None,
+                 "started": RUN["started"] if running else None, "stopping": stopping,
+                 "stop_ack": stopping and STOP_FILE.with_suffix(".ack").exists(),
+                 "stop_result": RUN.get("stop_result"), "committing": False}
     if running:
         with db.connect() as c:
+            if stopping:
+                from inquiry.dispatch import CARD_PENDING
+                state["committing"] = bool(c.execute("SELECT 1 FROM supplier WHERE status='sending' OR error=? "
+                                                     "UNION ALL SELECT 1 FROM outbox WHERE status='sending' LIMIT 1",
+                                                     (CARD_PENDING,)).fetchone())
             waiting = c.execute("SELECT s.error FROM supplier s JOIN task t ON t.id=s.task_id WHERE s.status='waiting_desktop' AND t.status='running' ORDER BY s.id DESC LIMIT 1").fetchone()
         state["waiting_reason"] = waiting[0] if waiting else None
     if not running and RUN.get("last_exit") not in (None, 0):
@@ -184,9 +274,29 @@ def spawn(args: list[str], kind: str, label: str, module=None):
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         with open(RUN_OUT, "w", encoding="utf-8") as out:
             entry = ["-m", module] if module else ["main.py"]
-            RUN.update(proc=subprocess.Popen([str(PY), "-B", *entry, *args], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, env=env,
-                                             creationflags=subprocess.CREATE_NO_WINDOW),
-                       kind=kind, label=label, started=time.time(), last_exit=None)
+            command = [str(PY), "-B", *entry, *args]
+            if isolation.ENABLED and isolation.MODE == "worker":
+                from lanhost.executor import Executor
+                proc = Executor(command, cwd=ROOT, env=env, output=out)
+            else:
+                proc = subprocess.Popen(command, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, env=env,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+            RUN.update(proc=proc, kind=kind, label=label, started=time.time(), last_exit=None, stop_result=None,
+                       collection_id=args[-1] if module == "inquiry.jobs" and kind == "collect" else None)
+
+
+def automatic_action(view):
+    """入队与停止串行，防止通过请求预检后才写进已暂停的队列。"""
+    @wraps(view)
+    def guarded(*args, **kwargs):
+        from inquiry import isolation
+        if not isolation.ENABLED or isolation.MODE != "worker":
+            return view(*args, **kwargs)
+        with SPAWN_LOCK:
+            if isolation.MANUAL.is_set() or RUN.get("stop_id") or isolation.DRAINING.is_set():
+                return jsonify(error="工作机已暂停，请先恢复自动执行"), 409
+            return view(*args, **kwargs)
+    return guarded
 
 
 @app.errorhandler(ValueError)
@@ -310,6 +420,7 @@ def overview():
     return jsonify(app_name=APP_NAME, today=today, run=run_state(), env=env_status(), tasks=tasks, observer=observer.STATE,
                    runtime={"virtual_machine": isolation.ENABLED and isolation.MODE != "worker",
                             "dedicated_worker": isolation.ENABLED and isolation.MODE == "worker",
+                            "manual": isolation.ENABLED and isolation.MANUAL.is_set(),
                             "allow_send": isolation.ALLOW_SEND if isolation.ENABLED else True},
                    collection=collection.status(), jobs=jobs.recent() if isolation.MODE == "worker" else [],
                    **({"selfcheck": selfcheck.latest()} if isolation.MODE == "worker" else {}),
@@ -407,6 +518,9 @@ def incident_summary():
 
 def start_reply_worker(assist=False):
     with SPAWN_LOCK:
+        from inquiry import isolation
+        if isolation.ENABLED and (isolation.MANUAL.is_set() or isolation.DRAINING.is_set()):
+            return
         if not run_state()["running"]:
             STOP_FILE.unlink(missing_ok=True)
             args = ["--reply-worker"] + (["--foreground-assist"] if assist else [])
@@ -430,6 +544,7 @@ def start_reply_pump():
 
 
 @app.post("/api/suppliers/<int:sid>/reply")
+@automatic_action
 def reply(sid):
     body = request.get_json(force=True)
     if body.get("confirm_send") is not True:
@@ -447,6 +562,7 @@ def cancel_reply(oid):
 
 
 @app.post("/api/outbox/<int:oid>/retry")
+@automatic_action
 def retry_reply(oid):
     with db.connect() as c:
         changed = c.execute("UPDATE outbox SET status='queued',error=NULL,updated_at=? WHERE id=? AND status='deferred'", (time.time(), oid)).rowcount
@@ -470,6 +586,7 @@ def task_report(task_id: int):
 
 
 @app.post("/api/run")
+@automatic_action
 def start_run():
     from inquiry import isolation, jobs
     if isolation.ENABLED and isolation.MODE == "worker":
@@ -510,6 +627,7 @@ def cancel_job(jid):
 
 
 @app.post("/api/jobs/<jid>/resume")
+@automatic_action
 def resume_job(jid):
     from inquiry import jobs, isolation
     if not isolation.ALLOW_SEND and jobs.get(jid)["dry_run"] is not True:
@@ -527,26 +645,29 @@ def collection_control():
             return jsonify(collection.pause())
         if body.get("action") != "start":
             raise ValueError("请刷新页面，点击「收集回复」或「暂停收集回复」")
-        if isolation.MANUAL.is_set():
-            return jsonify(error="全部自动操作已暂停，请先恢复自动执行后再收集"), 409
-        return jsonify(collection.start(body.get("request_id"), body.get("task_ids"))), 202
+        with SPAWN_LOCK:
+            if isolation.MANUAL.is_set():
+                return jsonify(error="全部自动操作已暂停，请先恢复自动执行后再收集"), 409
+            return jsonify(collection.start(body.get("request_id"), body.get("task_ids"))), 202
     return jsonify(collection.status())
 
 
 @app.post("/api/stop")
 def stop_run():
+    from inquiry import isolation
+    if isolation.ENABLED and isolation.MODE == "worker":
+        request_worker_stop()
+        return jsonify(ok=True)
     if not run_state()["running"]:
         return jsonify(error="当前没有在运行的询价程序"), 409
     STOP_FILE.write_text("stop", encoding="utf-8")
-    from inquiry import isolation
-    if isolation.ENABLED and isolation.MODE == "worker":
-        isolation.MANUAL.set()
     with db.connect() as c:
         c.execute("UPDATE outbox SET status='deferred',error='用户已停止，请点击继续发送后执行',updated_at=? WHERE status='queued'", (time.time(),))
     return jsonify(ok=True)
 
 
 @app.post("/api/collect")
+@automatic_action
 def collect():
     from inquiry import collection, isolation
     if isolation.ENABLED:
@@ -719,6 +840,9 @@ def deepseek_test():
 def start_background_services():
     """本地界面与虚拟机来宾共享启动逻辑；重启不会续发残留队列。"""
     if not run_state()["running"]:
+        from inquiry import isolation
+        if isolation.ENABLED and isolation.MODE == "worker" and STOP_FILE.exists():
+            request_worker_stop()
         with db.connect() as c:
             c.execute("UPDATE outbox SET status='deferred',error='系统已重启，请点击继续发送',updated_at=? WHERE status='queued'", (time.time(),))
             c.execute("UPDATE outbox SET status='uncertain',error='上次进程中断，请核实 QQ，不自动重发',updated_at=? WHERE status='sending'", (time.time(),))

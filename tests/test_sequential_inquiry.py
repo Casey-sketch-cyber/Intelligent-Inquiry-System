@@ -123,8 +123,9 @@ class SequentialInquiryTests(IsolatedTest):
         self.active_chat = row["company"]
         return Mock(url="https://qidian.qq.com/")
 
-    def send(self, window, text, *, expect_chat, company):
+    def send(self, window, text, *, expect_chat, company, before_send, cancelled):
         assert expect_chat == company == self.active_chat
+        before_send()
         part = text.split()[1]
         self.context.events.append(("send", part, company, self.clock.now))
         self.messages[expect_chat] = [{"self": True, "id": company, "text": text}]

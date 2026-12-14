@@ -66,6 +66,28 @@ def recover():
         c.execute("UPDATE inquiry_job SET status='interrupted',error='工作机重启，已保留进度；核对后可继续，发送结果不确定的消息不会重发' WHERE status='running'")
 
 
+def stop_pending(*, exited=False):
+    """停止后仍保留批次和每个型号的进度。只有取得执行锁后才能结算运行中的批次。"""
+    with db.connect(timeout=30 if exited else .25) as c:
+        c.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        c.execute("UPDATE outbox SET status='deferred',error='用户已停止，请点击继续发送后执行',updated_at=? "
+                  "WHERE status='queued'", (now,))
+        statuses = ["queued", "waiting_selfcheck", "waiting_verification", "waiting_member_login"]
+        if exited:
+            statuses.append("running")
+        for row in c.execute("SELECT id FROM inquiry_job WHERE status IN ("
+                             + ",".join("?" for _ in statuses) + ")", statuses).fetchall():
+            jid = row[0]
+            uncertain = c.execute("SELECT 1 FROM supplier s JOIN task t ON t.id=s.task_id "
+                                  "WHERE t.batch_id=? AND s.status IN ('sending','send_uncertain')", (jid,)).fetchone()
+            status = "interrupted" if uncertain else "stopped"
+            error = "发送结果待核实，禁止自动重发" if uncertain else "已停止，恢复自动执行后可手动继续"
+            c.execute("UPDATE inquiry_job SET status=?,finished_at=?,error=? WHERE id=?", (status, now, error, jid))
+            c.execute("UPDATE task SET status='stopped',finished_at=? WHERE batch_id=? AND status NOT IN ('done','dry-run')",
+                      (now, jid))
+
+
 def cancel(jid):
     with db.connect() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -86,6 +108,8 @@ def resume(jid):
         changed = c.execute("UPDATE inquiry_job SET status='queued',error=NULL,finished_at=NULL WHERE id=? AND status IN ('waiting_verification','interrupted','stopped','failed')", (jid,)).rowcount
         if not changed:
             raise ValueError("此批次不能继续")
+        c.execute("UPDATE supplier SET status='waiting_search',error=NULL WHERE sent_at IS NULL "
+                  "AND status IN ('pending','waiting_desktop') AND task_id IN (SELECT id FROM task WHERE batch_id=?)", (jid,))
         c.execute("UPDATE task SET status='queued',finished_at=NULL WHERE batch_id=? AND status NOT IN ('done','dry-run')", (jid,))
 
 
@@ -112,9 +136,8 @@ def dispatch_one():
     from ui import server
     if isolation.MANUAL.is_set() or isolation.DRAINING.is_set() or server.STOP_FILE.exists():
         return
-    with server.SPAWN_LOCK:
-        if server.run_state()["running"]:
-            return
+    # 自检及浏览器探测可能阻塞，停止入口不等它们释放启动锁。真正启动时 spawn 会再检查。
+    if not server.run_state()["running"]:
         state = server.browser_status()
         code = state.get("code")
         if code in ("verification", "login"):
@@ -224,7 +247,12 @@ def execute(jid):
             status, error = "failed", str(exc)[:400]
             log("询价批次未完成：" + error)
         with db.connect() as c:
+            if runner.stop_requested() and status not in ("done", "interrupted"):
+                status, error = "stopped", "已停止，恢复自动执行后可手动继续"
             c.execute("UPDATE inquiry_job SET status=?,finished_at=?,error=? WHERE id=?", (status, time.time(), error, jid))
+            if status == "stopped":
+                c.execute("UPDATE task SET status='stopped',finished_at=? WHERE batch_id=? AND status NOT IN ('done','dry-run')",
+                          (time.time(), jid))
             if status in ("waiting_verification", "waiting_member_login", "waiting_selfcheck"):
                 c.execute("UPDATE task SET status=?,finished_at=NULL WHERE batch_id=? AND status NOT IN ('done','dry-run')",
                           (status, jid))
@@ -234,13 +262,19 @@ def execute(jid):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--job", required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--job")
+    action.add_argument("--collection")
     parser.add_argument("--worker", action="store_true")
     args = parser.parse_args()
     if not args.worker:
         raise ValueError("询价队列只能由配对的第二台工作机执行")
     isolation.enable_worker()
-    execute(uuid.UUID(args.job).hex)
+    if args.collection:
+        from . import collection
+        collection.process_round(uuid.UUID(args.collection).hex)
+    else:
+        execute(uuid.UUID(args.job).hex)
 
 
 if __name__ == "__main__":

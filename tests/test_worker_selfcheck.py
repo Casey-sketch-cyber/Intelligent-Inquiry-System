@@ -119,7 +119,7 @@ class WorkerSelfcheckTests(IsolatedTest):
              patch.object(qq, "read_messages") as read, patch.object(qq, "send_text") as send:
             self.assertIsNone(runner.inquire(task, row))
         opened.assert_called_once_with(task, row)
-        verify.assert_called_once_with(runner.win, row["company"], "示例会话")
+        verify.assert_called_once_with(runner.win, row["company"], "示例会话", cancelled=runner.stop_requested)
         probe.assert_called_once_with(win=runner.win)
         read.assert_not_called()
         send.assert_not_called()

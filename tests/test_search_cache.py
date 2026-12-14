@@ -196,8 +196,9 @@ class SearchCacheTests(IsolatedTest):
             active_chat = row["company"]
             return Mock(url="https://qidian.qq.com/")
 
-        def send(_window, text, *, expect_chat, company):
+        def send(_window, text, *, expect_chat, company, before_send, cancelled):
             self.assertEqual(expect_chat, active_chat)
+            before_send()
             history.append({"id": "simulated-message", "text": text, "self": True})
             context.events.append(("send", part, company, self.clock.now))
 
