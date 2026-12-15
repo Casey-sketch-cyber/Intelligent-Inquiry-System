@@ -14,8 +14,10 @@ max_wait_minutes = 90
 skip_recent_hours = 24
 
 [pacing]
-min_interval = 20
-max_interval = 45
+min_interval = 1                # 同一型号两条询价之间随机 1–3 秒（最少 1 秒）
+max_interval = 3
+part_gap_min = 8                # 换下一个型号前随机 8–12 秒
+part_gap_max = 12
 max_per_hour = 60
 search_min_interval = 30        # 型号搜索和翻页共用的最短间隔（秒）
 search_max_per_10min = 10       # 任意连续十分钟内最多搜索多少次

@@ -202,7 +202,9 @@ class OutboxTests(IsolatedTest):
 
     def test_global_rate_limit_survives_worker_restart(self):
         dispatch.record_attempt(1, "inquiry")
-        self.assertGreater(dispatch.rate_delay({"min_interval": 0}), 19)
+        delay = dispatch.rate_delay({"min_interval": 0})
+        self.assertGreater(delay, 0.9)  # 配置成 0 也保留 1 秒下限
+        self.assertLessEqual(delay, 1.0)
         with db.connect() as c:
             c.executemany("INSERT INTO send_attempt(created_at,kind) VALUES(?,'reply')", [(time.time() - 120,)] * 60)
         self.assertGreater(dispatch.rate_delay({"max_per_hour": 600}), 3400)

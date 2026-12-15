@@ -3,7 +3,6 @@ import datetime
 import hashlib
 import json
 import math
-import random
 import re
 import signal
 import time
@@ -260,6 +259,9 @@ class Runner:
         for index, t in enumerate(self.tasks):
             if self.stop_requested():
                 break
+            if index and self.sent_times:
+                # 换型号时与上一条发送至少隔开 part_gap；同型号内只受 send_gap 约束。
+                self.next_send_at = max(self.next_send_at, self.sent_times[-1] + dispatch.part_gap(self.pacing))
             self.next_search = self.tasks[index + 1] if index + 1 < len(self.tasks) else None
             if self.next_search and workbench.part_key(self.next_search.part_no) == workbench.part_key(t.part_no):
                 self.next_search = None
@@ -420,7 +422,7 @@ class Runner:
                 done += 1
                 t.wave_remaining -= 1
                 if done < size:
-                    self.idle(random.uniform(float(self.pacing.get("min_interval", 20)), float(self.pacing.get("max_interval", 45))))
+                    self.idle(dispatch.send_gap(self.pacing))
             if self.check_done(t):
                 break
         if t.wave_remaining == 0:
@@ -658,8 +660,7 @@ class Runner:
         # 文字一发出去就立刻记账，再发名片；这样就算后面出问题，也不会因为漏记而重复询价
         now = time.time()
         self.sent_times.append(now)
-        self.next_send_at = now + random.uniform(max(20, float(self.pacing.get("min_interval", 20))),
-                                                 max(20, float(self.pacing.get("max_interval", 45))))
+        self.next_send_at = now + dispatch.send_gap(self.pacing)
         if t.sent == 0:
             t.started_at = now
         t.sent += 1

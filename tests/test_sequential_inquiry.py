@@ -159,6 +159,33 @@ class SequentialInquiryTests(IsolatedTest):
         self.assertEqual(jobs.get(jid)["status"], "done")
         self.assertEqual(self.task_states(jid), ["done"] * 3)
 
+    def test_fast_pacing_uses_short_gaps_within_model_and_longer_between_models(self):
+        # 用户 2026-12-10 决定：同型号随机 1–3 秒，换型号随机 8–12 秒；每小时上限仍由 rate_delay 控制。
+        self.settings["pacing"].update(min_interval=1, max_interval=3, part_gap_min=8, part_gap_max=12)
+        jid = self.submit(2)
+        with patch.object(dispatch.random, "uniform", side_effect=lambda lo, hi: lo) as uniform:
+            jobs.execute(jid)
+        ranges = [c.args for c in uniform.call_args_list]
+        self.assertIn((1.0, 3.0), ranges)
+        self.assertIn((8.0, 12.0), ranges)
+        sends = [e for e in self.context.events if e[0] == "send"]
+        self.assertEqual([e[1] for e in sends], ["MODEL0"] * 3 + ["MODEL1"] * 3)
+        gaps = [right[3] - left[3] for left, right in zip(sends, sends[1:])]
+        for gap in gaps[:2] + gaps[3:]:
+            self.assertGreaterEqual(gap, 1)
+            self.assertLess(gap, 8)  # 同型号内不应被换型号间隔或旧的 20 秒拖慢
+        self.assertGreaterEqual(gaps[2], 8)
+        self.assertEqual(jobs.get(jid)["status"], "done")
+
+    def test_pacing_floor_and_settings_validation(self):
+        self.assertGreaterEqual(dispatch.send_gap({"min_interval": 0, "max_interval": 0}), 1)
+        self.assertGreaterEqual(dispatch.part_gap({"part_gap_min": 0, "part_gap_max": 0}), 1)
+        client = server.app.test_client()
+        for pacing in ({"min_interval": 0.5, "max_interval": 3}, {"min_interval": 3, "max_interval": 1},
+                       {"part_gap_min": 12, "part_gap_max": 8}, {"max_per_hour": 61}):
+            with self.subTest(pacing=pacing):
+                self.assertEqual(client.put("/api/settings", json={"pacing": pacing}).status_code, 400)
+
     def test_thirty_models_keep_at_most_two_search_tabs(self):
         jid = self.submit(30, max_suppliers=1)
         jobs.execute(jid)
