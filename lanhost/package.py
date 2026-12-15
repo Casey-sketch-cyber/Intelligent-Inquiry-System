@@ -19,6 +19,74 @@ PYTHON_INSTALLER = "python.3.12.10.nupkg"
 PYTHON_SHA256 = "0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8"
 QQ_INSTALLER = "QQ_9.9.36_260924_x64_01.exe"
 
+OFFICE_GUIDE = r"""天芯智能询价系统  /  双机版
+首次安装请从办公电脑开始
+
+准备两台 64 位 Windows 电脑，均有可写的 D 盘和 Microsoft Edge。
+两台电脑接入同一可信局域网，使用专用网络。安装材料随包提供。
+登录 QQ、搜索 IC交易网和使用 DeepSeek 需要联网及自己的账号。
+
+第一步  在办公电脑安装
+  1. 把整个压缩包解压到 D 盘的独立文件夹，不要在压缩包内直接运行。
+  2. 双击「1_安装办公电脑.cmd」。等到工作台打开，安装程序会自动生成工作机包。
+  3. 双击「2_打开工作机安装包目录.cmd」，把里面的「QQ工作机安装包-….zip」
+     复制到另一台电脑的 D 盘。只复制这个 ZIP，保留办公电脑上的原文件。
+     如果文件丢失，可在未配对的工作台展开「生成工作机安装包」，不勾选迁移，
+     点击「生成 D 盘部署包」。安装包只供本企业的配对电脑使用。
+
+第二步  在另一台电脑安装 QQ 工作机
+  1. 解压新生成的工作机 ZIP，双击「1_安装QQ工作机.cmd」。
+     如需自动解析报价和生成回复建议，按提示输入自己的 DeepSeek API 密钥。
+     输入内容不显示，直接回车可跳过。请勿把密钥或连接文件发给他人。
+  2. 工作机状态页打开后，运行「2_允许办公电脑连接.cmd」，确认 Windows 管理员提示。
+  3. 登录桌面 QQ。未安装时可运行 D:\TianxinWorker\data\QQ-install.exe。
+     将 QQ 程序和消息文件存储位置设在 D 盘。工作机页面点「打开 IC交易网登录」，
+     在打开的专用浏览器里完成登录和验证。保持工作机桌面登录、解锁、唤醒。
+  4. 点「打开连接文件夹」，把「办公电脑连接.json」安全复制回办公电脑的 D 盘。
+
+第三步  连接并试运行
+  1. 在办公端选择刚复制的 JSON，点「验证并连接」。确认显示工作机在线。
+  2. 保持常规发送锁定，点「恢复自动执行」。先用一个型号、一个供应商试运行，
+     确认能搜到结果。试运行只搜索，不发消息。
+  3. 准备正式询价时，先暂停全部操作，等工作机空闲，点「开放常规实发」并确认，
+     再点「恢复自动执行」。正式提交会真实联系供应商，请先核对型号、数量和话术。
+  4. 需要读取报价时点「收集回复」。核对建议后手动确认跟进，也可在任务详情导出报表。
+
+日常使用
+  办公电脑双击 D:\TianxinOffice\Start.cmd，工作机双击 D:\TianxinWorker\Start.cmd。
+  关闭网页不会停止服务。需要中止时请点顶部的全局停止按钮，等到显示已暂停。
+  先核对 QQ 中待核实的消息，恢复自动执行后按需继续批次或回复。
+  网络地址变化时，在工作机点「更新连接文件」，回办公端重新导入。端口变化时
+  重新运行「2_允许办公电脑连接.cmd」。若工作机无法连接，先检查两台电脑是否
+  同一专用网络、工作机状态页是否能打开，勿关闭防火墙或向公网开放端口。
+
+后补模型密钥
+  在工作机用记事本打开 D:\TianxinWorker\.env，在 DEEPSEEK_API_KEY= 后填入密钥。
+  保存后等任务停止再重启工作机并登录 Windows。仅重新打开状态页不会重新加载配置。
+
+安装中断可重新运行同一安装包，保留原目录。遇到已有不同版本的提示，请联系交付方。
+如需排查，请提供错误画面并遮住私密内容。安装日志在对应安装目录的 data\logs 下。
+"""
+
+WORKER_GUIDE = r"""天芯智能询价系统  /  QQ 工作机
+只在第二台 Windows 电脑安装。此包由配套办公电脑生成，请勿跨客户转发。
+
+1. 解压到 D 盘，双击「1_安装QQ工作机.cmd」。如需报价解析和回复建议，
+   按提示输入自己的 DeepSeek API 密钥。输入时不显示，直接回车可跳过。
+2. 状态页打开后双击「2_允许办公电脑连接.cmd」，确认 Windows 管理员提示。
+   两台电脑需处在同一可信的专用网络。不要关闭防火墙。
+3. 登录桌面 QQ。需要安装时运行 D:\TianxinWorker\data\QQ-install.exe，
+   将 QQ 及消息存储位置设在 D 盘。点击「打开 IC交易网登录」并完成登录。
+4. 点「打开连接文件夹」，将「办公电脑连接.json」安全复制到配套办公电脑，
+   在工作台点「验证并连接」。该文件含连接凭据，请勿外传。
+5. 新安装默认暂停、实发锁定。先在办公端恢复自动执行并选择试运行。
+   正式发送前，先暂停并等工作机空闲，再从办公端开放常规实发和恢复自动执行。
+
+工作机需要保持桌面登录、解锁、唤醒。关闭页面不会停止服务。
+重新打开状态页请双击 D:\TianxinWorker\Start.cmd。
+补填模型密钥请编辑 D:\TianxinWorker\.env 的 DEEPSEEK_API_KEY，保存后重启工作机。
+"""
+
 
 def source_archive(path):
     files = [ROOT / name for name in ("main.py", "requirements.lock.txt", "settings.example.toml", ".env.example")]
@@ -90,7 +158,9 @@ def build(role="worker", with_data=False):
     try:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
         parent = require_d_path(DATA_DIR / "lan/packages")
-        folder = parent / (role + "-" + stamp)
+        bundle = parent / (role + "-" + stamp)
+        # 办公端把安装材料收进子目录，避免客户误点随包提供的 QQ 安装器。
+        folder = bundle / "setup" if role == "office" else bundle
         folder.mkdir(parents=True)
         source_archive(folder / "application.zip")
         copy_materials(folder)
@@ -106,28 +176,32 @@ def build(role="worker", with_data=False):
             copy_seed(folder / "seed")
         title = "QQ工作机" if role == "worker" else "办公电脑"
         entry = '@echo off\r\ncd /d "%~dp0"\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"\r\nif errorlevel 1 pause\r\n'
-        (folder / ("1_安装" + title + ".cmd")).write_bytes(entry.encode("ascii"))
+        if role == "office":
+            entry = entry.replace(r"%~dp0install.ps1", r"%~dp0setup\install.ps1")
+            open_packages = ('@echo off\r\nif not exist "D:\\TianxinOffice\\data\\lan\\packages\\" '
+                             '(echo Please finish office setup first. & pause & exit /b 1)\r\n'
+                             'explorer.exe "D:\\TianxinOffice\\data\\lan\\packages"\r\n')
+            (bundle / "2_打开工作机安装包目录.cmd").write_bytes(open_packages.encode("ascii"))
+        (bundle / ("1_安装" + title + ".cmd")).write_bytes(entry.encode("ascii"))
         if role == "worker":
             rule = '@echo off\r\ncd /d "%~dp0"\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0allow_connection.ps1"\r\npause\r\n'
             (folder / "2_允许办公电脑连接.cmd").write_bytes(rule.encode("ascii"))
-        text = ["天芯智能询价系统 · " + title + "部署包", "", "请在目标电脑 D 盘解压，运行 1_安装入口。",
-                "系统安装到 D:\\TianxinWorker（工作机）或 D:\\TianxinOffice（办公电脑）；同包中断可续装，已有业务数据保留。",
-                "工作机必须是另一台 Windows 电脑。需要本人登录 Windows、QQ 和 IC交易网；QQ 自身数据目录也需核验位于 D 盘。",
-                "工作机安装后先运行 2_允许办公电脑连接，再将 data\\lan\\办公电脑连接.json 复制回办公电脑导入。",
-                "工作机启动默认暂停；完成登录后再开始采集。本版本锁定真实发送。",
-                "工作机重启后需要本人登录 Windows，程序随登录启动；不保存自动登录密码。",
-                "本包含本企业历史及模型密钥，不能给其他客户。" if with_data else "此包不含客户历史数据库、模型密钥或 QQ 登录态。"]
-        (folder / "部署说明.txt").write_text("\n".join(text) + "\n", encoding="utf-8-sig")
+        guide = OFFICE_GUIDE if role == "office" else WORKER_GUIDE
+        if with_data:
+            guide = "此包可能含本企业历史及模型密钥，严禁外传。\n\n" + guide
+        (bundle / "0_部署说明.txt").write_text(guide, encoding="utf-8-sig")
         manifest = {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in folder.rglob("*") if p.is_file()}
         config.save_json(folder / "manifest.json", manifest)
         name = title + "安装包" + ("-仅本企业迁移" if with_data else "") + "-" + stamp + ".zip"
         archive = parent / name
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
-            for path in folder.rglob("*"):
+        temporary = archive.with_suffix(".partial")
+        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for path in bundle.rglob("*"):
                 if path.is_file():
-                    z.write(path, path.relative_to(folder).as_posix())
-        return {"path": str(archive), "folder": str(folder), "private_migration": with_data,
+                    z.write(path, path.relative_to(bundle).as_posix())
+        temporary.rename(archive)
+        return {"path": str(archive), "folder": str(bundle), "private_migration": with_data,
                 "bytes": archive.stat().st_size}
     finally:
         BUILD_LOCK.release()
