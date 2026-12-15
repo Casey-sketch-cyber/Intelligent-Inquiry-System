@@ -267,10 +267,14 @@ class BackgroundTests(IsolatedTest):
         editor, value, invoke, button = Mock(), Mock(), Mock(), Mock()
         editor.ClassName = "is-empty"
         value.IsReadOnly = False
+        value.Value = ""
+        value.SetValue.side_effect = lambda _: setattr(editor, "ClassName", "filled")
+        invoke.Invoke.side_effect = lambda: setattr(editor, "ClassName", "is-empty")
         editor.GetPattern.return_value = value
         button.GetPattern.return_value = invoke
         with patch.object(qq, "verify_supplier"), patch.object(qq, "editor_of", return_value=editor), \
-             patch.object(qq, "find", return_value=button), patch.object(qq, "editor_text", return_value="hello"), \
+             patch.object(qq, "find", return_value=button), \
+             patch.object(qq, "editor_text", side_effect=lambda ed: "" if ed.ClassName == "is-empty" else "hello"), \
              patch.object(qq, "current_chat_name", return_value="chat"), patch.object(qq.time, "sleep"), \
              patch.object(qq.auto, "SetClipboardText") as clipboard:
             qq.send_text(object(), "hello", "chat", company="company")

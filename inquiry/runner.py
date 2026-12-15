@@ -104,6 +104,7 @@ class Runner:
         self.page = None
         self.win = None
         self._stop = False
+        self.pause_reason = None
         self.paused = False
 
     def wait_for_qq(self):
@@ -643,6 +644,12 @@ class Runner:
                 return False
             prior = db.supplier(sid)
             db.update_supplier(sid, status="waiting_desktop", chat_name=name or prior.get("chat_name"), error=str(e)[:300])
+            if isinstance(e, qq.DraftChanged):
+                # 编辑冲突必须由用户核对后继续，不在 30 秒后自行重试。
+                self.pause_reason = str(e)
+                self._stop = True
+                log("询价暂停：" + self.pause_reason)
+                return False
             if prior.get("error") != str(e)[:300]:
                 log(f"  暂停 {company}：{e}")
                 if isinstance(e, qq.EditorUnavailable):
@@ -661,7 +668,6 @@ class Runner:
             incidents.record("identity_unverified", "inquiry_send", severity="warning", task_id=t.id, supplier_id=sid, error=e)
             return False
         except Exception as e:
-            self.cleanup_draft(name, t.text)
             db.update_supplier(sid, status="send_uncertain" if invoked else "failed", chat_name=name, error=str(e)[:300])
             if invoked:
                 self._stop = True
@@ -713,7 +719,9 @@ class Runner:
                 db.add_message(sid, "out", "[名片]")
                 db.update_supplier(sid, error=None)
             except Exception as e:
-                self.cleanup_draft(name, None)
+                if isinstance(e, qq.DraftChanged):
+                    self.pause_reason = "文字询价已发，名片未发送。" + str(e)
+                    self._stop = True
                 notes.append(f"名片结果待核实：{e}" if isinstance(e, SendUncertainError) else f"名片未发送：{e}")
                 db.update_supplier(sid, error="；".join(notes))
                 log(f"  ! {company}：询价已发，{notes[-1]}")
@@ -724,20 +732,6 @@ class Runner:
         log(f"  ✓ 已询价 {company} → QQ会话「{name}」"
             + ("（聊天记录里已有同样询价，未重复发送）" if already else ""))
         return True
-
-    def cleanup_draft(self, name: str | None, text: str | None):
-        """发送失败后清掉输入框里我们自己留下的内容（text=None 表示清掉任何残留，比如没发出去的图片）。"""
-        try:
-            if not name or qq.current_chat_name(self.win) != name:
-                return
-            ed = qq.editor_of(self.win)
-            if ed is None or "is-empty" in ed.ClassName:
-                return
-            if text is None or qq._norm(qq.editor_text(ed)) == qq._norm(text):
-                if qq.clear_editor(self.win, name):
-                    log("    已清掉输入框里没发出去的内容")
-        except Exception:
-            pass
 
     # ---------- 回复 ----------
     def idle(self, seconds: float, poll: bool = True):

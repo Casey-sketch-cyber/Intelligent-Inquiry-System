@@ -248,7 +248,7 @@ def execute(jid):
             log("询价批次未完成：" + error)
         with db.connect() as c:
             if runner.stop_requested() and status not in ("done", "interrupted"):
-                status, error = "stopped", "已停止，恢复自动执行后可手动继续"
+                status, error = "stopped", runner.pause_reason or "已停止，恢复自动执行后可手动继续"
             c.execute("UPDATE inquiry_job SET status=?,finished_at=?,error=? WHERE id=?", (status, time.time(), error, jid))
             if status == "stopped":
                 c.execute("UPDATE task SET status='stopped',finished_at=? WHERE batch_id=? AND status NOT IN ('done','dry-run')",
