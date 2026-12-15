@@ -21,7 +21,7 @@
 
 ## 待办
 
-- [ ] 待 Claude 评审议题请求 `docs/opinions/fast-stable-inquiry/REQUEST.md`：评估询价流程提速（含用户提出的“4 家 4 秒 / 1 秒一家”可行性与边界）、防客户误触高稳定性方案，以及可靠及时停止控制方案。
+- [ ] 议题 `fast-stable-inquiry`：Claude 阶段一已提交（`docs/opinions/fast-stable-inquiry/claude.md`），建议新增 T27–T32（可靠停止、发送前内容核对、准备与等待并行、逐步耗时、QQ 后台发送实测、暂停可见）。待用户拍板：是否突破 20 秒/60 条红线（Claude 建议不突破）、是否去掉发送间隔抖动、单机期间客户能否同时用电脑、停止看门狗时限。如需其他 AI 独立出方案，按 independent-opinion 先提交阶段一再看 claude.md。
 - [ ] 按 `docs/TASKS.md` 依次完成 T01–T20（建议顺序：T01 → T05 → T02 → T06 → T03，其余按优先级）。
 - [ ] 单机交付方案已评审，结论见 `docs/standalone-delivery-review.md` 末尾。下一步：#16（含 T21）变基到 `main` 后合并，登记 T22–T26；由业务方确认评审结论中的 5 项。
 - [ ] T03 直开开启前：
@@ -39,6 +39,12 @@
 - IC交易网要求登录或验证码时需人工处理。不确定的发送保留待核实状态。
 
 ## 工作记录
+
+### 2026-12-10 · Claude · claude/opinion-fast-stable-inquiry
+
+- **完成**：审查并合并 PR #17（议题请求）。按 independent-opinion 写阶段一 `docs/opinions/fast-stable-inquiry/claude.md`：结论是 1 秒一家与红线、风控和身份核验均冲突，不改红线时 4 家可从约 2.5 分钟压到约 70 秒（推算）；停止链路发现“正在停止”回跳、重复点停止残留 `stop.flag` 卡住收集与回复泵、无看门狗；前台发送点击前未核对输入框内容且覆盖剪贴板。
+- **未完成**：所有秒数为代码固定等待推算，未实测；上述缺陷均为读代码推断，未写复现测试、未实机复现；T27–T32 未登记到 `docs/TASKS.md`，待用户拍板后再登记。
+- **注意 / 坑**：`stop.flag` 被 Runner 读到即删除，服务端又用它判断 `stopping`，改停止逻辑时两边要一起改。
 
 ### 2026-12-10 · Antigravity · antigravity/request-fast-stable-inquiry
 
