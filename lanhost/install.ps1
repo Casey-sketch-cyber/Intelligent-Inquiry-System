@@ -83,6 +83,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Existing virtual environment points elsewhere; files were preserved' }
     Save-SetupState $root $plan.State 'dependencies'
     Invoke-SetupModule "$root\.venv\Scripts\python.exe" $root 'pip' @('install','--no-index','--no-compile','--disable-pip-version-check','--find-links',(Join-Path $source 'wheels'),'-r',"$root\requirements.lock.txt")
+    Invoke-SetupModule "$root\.venv\Scripts\python.exe" $root 'pip' @('check','--disable-pip-version-check')
     Save-SetupState $root $plan.State 'initial-data'
     $seed = Join-Path $source 'seed'
     foreach ($pairing in @(@('.env','.env.example'),@('settings.toml','settings.example.toml'))) {
@@ -103,7 +104,7 @@ try {
     Save-SetupState $root $plan.State 'enrollment'
     if ($role -eq 'worker') {
         if ($plan.Enrolled) { Invoke-SetupModule "$root\.venv\Scripts\python.exe" $root 'lanhost.setup' @('verify-worker') }
-        else { Invoke-SetupModule "$root\.venv\Scripts\python.exe" $root 'lanhost.setup' @('worker','--bootstrap',(Join-Path $source 'bootstrap.json')) }
+        else { Invoke-SetupModule "$root\.venv\Scripts\python.exe" $root 'lanhost.setup' @('worker','--bootstrap',(Join-Path $source 'bootstrap.json'),'--first-install') }
         Copy-SetupInitialFile $qq "$root\data\QQ-install.exe"
         $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         if (-not (Test-Path -LiteralPath $run)) { New-Item -Path $run -Force | Out-Null }
@@ -113,7 +114,7 @@ try {
         $offline = "$root\offline"
         foreach ($name in @('python.3.12.10.nupkg','QQ_9.9.36_260924_x64_01.exe')) { Copy-SetupInitialFile (Join-Path $source $name) (Join-Path $offline $name) }
         foreach ($wheel in Get-ChildItem -LiteralPath (Join-Path $source 'wheels') -Filter *.whl) { Copy-SetupInitialFile $wheel.FullName (Join-Path $offline ('wheels\' + $wheel.Name)) }
-        Invoke-SetupModule "$root\.venv\Scripts\python.exe" $root 'lanhost.setup' @('office')
+        Invoke-SetupModule "$root\.venv\Scripts\python.exe" $root 'lanhost.setup' @('office','--first-install')
     }
     $entry = if ($role -eq 'worker') { 'start_worker.ps1' } else { 'start_controller.ps1' }
     $cmd = "@echo off`r`ncd /d `"$root`"`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$root\lanhost\$entry`"`r`nif errorlevel 1 pause`r`n"

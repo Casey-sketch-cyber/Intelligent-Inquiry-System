@@ -48,8 +48,8 @@
   </section>
 </section>
 <section id="connectionProblem" hidden style="margin:20px 28px;padding:18px 22px;background:#fff8e8;border:1px solid #eed7a5;border-radius:12px" role="status"><strong id="connectionTitle">正在重新连接 QQ 工作机</strong><p id="connectionDetail"></p><p>页面会自动重新检查连接。这里只重试连接状态，不会重新提交询价或发送消息。</p><button id="retryConnection">立即重连</button> <button id="changeConnection">更新连接文件</button></section>
-<main id="welcome" hidden><h2 id="welcomeTitle">连接你的 QQ 工作机</h2><ol id="setupInstructions"><li>将工作机安装包复制到第二台 Windows 电脑的 D 盘，解压并运行「1_安装QQ工作机.cmd」。</li><li>在工作机登录 QQ 和 IC交易网，按包内说明允许本局域网连接。</li><li>把工作机生成的「办公电脑连接.json」复制回本电脑，在下方导入。</li></ol><label for="connection">导入工作机连接文件</label><br><input id="connection" type="file" accept=".json,application/json"><button class="primary" id="import">验证并连接</button><p class="muted">文件包含本企业的配对凭据，请保存在 D 盘。工作机更换网络地址后，可在工作机更新连接文件并重新导入。</p>
-<details id="deployment"><summary>生成工作机安装包</summary><p>先在办公电脑生成安装包，再复制到本企业的第二台电脑。</p><label><input id="withData" type="checkbox"> 包含本机已有型号、设置和模型密钥（仅供本企业迁移）</label><p><button id="build">生成 D 盘部署包</button></p><p id="buildResult" class="muted"></p></details></main>
+<main id="welcome" hidden><h2 id="welcomeTitle">连接你的 QQ 工作机</h2><ol id="setupInstructions"><li>首次安装办公端后，双击安装包里的「2_打开工作机安装包目录.cmd」。把生成的工作机 ZIP 复制到第二台电脑的 D 盘，解压并运行「1_安装QQ工作机.cmd」。</li><li>在工作机登录 QQ 和 IC交易网，按包内说明允许本局域网连接。</li><li>把工作机生成的「办公电脑连接.json」复制回本电脑，在下方导入。</li></ol><label for="connection">导入工作机连接文件</label><br><input id="connection" type="file" accept=".json,application/json"><button class="primary" id="import">验证并连接</button><p class="muted">文件包含本企业的配对凭据，请保存在 D 盘。工作机更换网络地址后，可在工作机更新连接文件并重新导入。</p>
+<details id="deployment"><summary>生成工作机安装包</summary><p>如果需要重新生成工作机包，请在本电脑操作。新安装请保持下方选项未勾选。</p><label><input id="withData" type="checkbox"> 包含本机已有型号、设置和模型密钥（仅供本企业迁移）</label><p><button id="build">生成 D 盘部署包</button></p><p id="buildResult" class="muted"></p></details></main>
 <iframe id="workbench" title="双机询价工作台"></iframe>
 <script>
 let shown=false,busy=false,lastStatus=null,knownPaired=null,editingConnection=false,refreshing=null;
