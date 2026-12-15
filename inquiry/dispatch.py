@@ -45,16 +45,39 @@ def record_attempt(sid, kind):
         c.execute("INSERT INTO send_attempt(created_at,supplier_id,kind) VALUES(?,?,?)", (time.time(), sid, kind))
 
 
+CARD_PENDING = "名片发送中，结果待核实"
+
+
+def begin_send(sid, kind, cancelled, *, chat=None, oid=None):
+    """QQ 即将点击或调用 Invoke 时，原子登记尝试和在途状态。"""
+    with db.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if cancelled():
+            raise qq.DesktopDeferred("已停止，未点击发送")
+        now = time.time()
+        if kind == "reply":
+            if not c.execute("UPDATE outbox SET status='sending',updated_at=?,error=NULL "
+                             "WHERE id=? AND status='queued'", (now, oid)).rowcount:
+                raise qq.DesktopDeferred("回复已取消或暂停，未发送")
+        elif kind == "card":
+            c.execute("UPDATE supplier SET error=? WHERE id=?", (CARD_PENDING, sid))
+        else:
+            c.execute("UPDATE supplier SET status='sending',chat_name=?,attempted_at=? WHERE id=?", (chat, now, sid))
+        c.execute("INSERT INTO send_attempt(created_at,supplier_id,kind) VALUES(?,?,?)", (now, sid, kind))
+
+
 def recover_interrupted():
     """只能在拿到 runner.lock 后调用。"""
     with db.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         interrupted = c.execute("SELECT supplier_id FROM outbox WHERE status='sending' "
-                                "UNION SELECT id FROM supplier WHERE status='sending'").fetchall()
+                                "UNION SELECT id FROM supplier WHERE status='sending' OR error=?", (CARD_PENDING,)).fetchall()
+        c.execute("UPDATE supplier SET error='名片发送中断，请核实 QQ，禁止自动重发' WHERE error=?", (CARD_PENDING,))
         c.execute("UPDATE outbox SET status='uncertain',error='执行进程中断，结果待核实；请查看 QQ，禁止自动重发',updated_at=? WHERE status='sending'", (time.time(),))
         c.execute("UPDATE supplier SET status='send_uncertain',error='发送期间进程中断，请核实 QQ；禁止自动重发' WHERE status='sending'")
     for row in interrupted:
         incidents.record("send_uncertain", "recovery", severity="error", supplier_id=row[0])
+    return len(interrupted)
 
 
 def process_one(win, pacing, cancelled=lambda: False):
@@ -84,17 +107,18 @@ def process_one(win, pacing, cancelled=lambda: False):
         original = db.messages(sid, "out")
         if not original:
             raise SupplierIdentityError("找不到原询价，无法确认会话绑定")
-        qq.verify_bound_history(win, item["chat_name"], original[0], target.get("inquiry_message_id"), target.get("sent_at"))
+        qq.verify_bound_history(win, item["chat_name"], original[0], target.get("inquiry_message_id"),
+                                target.get("sent_at"), cancelled=cancelled)
         if cancelled():
             return False
-        with db.connect() as c:
-            changed = c.execute("UPDATE outbox SET status='sending',updated_at=?,error=NULL WHERE id=? AND status IN ('queued','deferred')",
-                                (time.time(), oid)).rowcount
-        if not changed:
-            return False
-        record_attempt(sid, "reply")
-        invoked = True
-        qq.send_text(win, item["content"], expect_chat=item["chat_name"], company=item["company"])
+
+        def commit_reply():
+            nonlocal invoked
+            begin_send(sid, "reply", cancelled, oid=oid)
+            invoked = True
+
+        qq.send_text(win, item["content"], expect_chat=item["chat_name"], company=item["company"],
+                     cancelled=cancelled, before_send=commit_reply)
         with db.connect() as c:
             c.execute("INSERT INTO message(supplier_id,direction,content,seen_at) VALUES(?,'out',?,?)", (sid, item["content"], time.time()))
             c.execute("UPDATE outbox SET status='sent',updated_at=?,error=NULL WHERE id=?", (time.time(), oid))
@@ -123,6 +147,8 @@ def run_worker():
     from . import isolation, selfcheck
     from .settings import SETTINGS
     from .runner import STOP_FILE
+    if STOP_FILE.exists():
+        return
     recover_interrupted()
     try:
         if isolation.ENABLED and isolation.MODE == "worker":

@@ -129,11 +129,11 @@ function renderChrome() {
   const collected=ov.collection || {};
   const collectionStatus=$("#collectionStatus"),startCollection=$("#collectReplies"),pauseCollection=$("#pauseCollectReplies");
   if(collectionStatus)collectionStatus.textContent=collected.text || '等待手动收集回复';
-  if(startCollection){startCollection.disabled=!!collected.pending;startCollection.onclick=()=>collectionAction('start');}
+  if(startCollection){startCollection.disabled=!!collected.pending||run.stopping||!!ov.runtime?.manual;startCollection.onclick=()=>collectionAction('start');}
   if(pauseCollection){pauseCollection.disabled=!collected.pending;pauseCollection.onclick=()=>collectionAction('pause');}
   $("#pills").innerHTML =
     pill(e.qq.ok, "QQ", e.qq.text) + pill(e.browser.ok, "IC交易网", e.browser.text) + pill(e.deepseek.ok, "DeepSeek", e.deepseek.text) +
-    `<span class="pill"><span class="dot ${run.running ? "run" : "ok"}"></span>${ov.collection?.active ? "正在读取回复" : run.running ? (run.stopping ? "正在停止…" : run.waiting_reason ? "等待 QQ 协助" : "运行中") : esc(ov.collection?.text || "空闲")}</span>`;
+    `<span class="pill"><span class="dot ${run.running ? "run" : "ok"}"></span>${run.stopping ? "正在停止…" : ov.collection?.active ? "正在读取回复" : run.running ? (run.waiting_reason ? "等待 QQ 协助" : "运行中") : esc(ov.collection?.text || "空闲")}</span>`;
   const selfcheck = $("#selfcheckStatus");
   const description = hasSelfcheck(ov) ? selfcheckDescription(ov.selfcheck) : "";
   const text = ov.selfcheck ? `QQ 版本 ${ov.selfcheck.qq_version || "未识别"} · Edge 版本 ${ov.selfcheck.edge_version || "未识别"} · ${description}` : description;
@@ -159,11 +159,16 @@ async function collectionAction(action){
   }catch(e){toast(e.message,'bad');}finally{collectionBusy=false;}
 }
 
+let overviewVersion=0, stopPending=false;
 async function refreshOverview() {
+  const version=++overviewVersion;
   const wasRunning = S.ov?.run?.running;
   try {
-    S.ov = await api("/api/overview");
+    const data = await api("/api/overview");
+    if (version !== overviewVersion || stopPending) return;
+    S.ov = data;
   } catch (e) {
+    if (version !== overviewVersion || stopPending) return;
     $("#pills").innerHTML = `<span class="pill"><span class="dot bad"></span>与后台服务断开，请重新打开界面</span>`;
     const selfcheck = $("#selfcheckStatus");
     if (selfcheck) selfcheck.hidden = true;
@@ -186,19 +191,19 @@ function renderDashboard(force = false) {
   if (!force && key === S.dashKey && view.dataset.page === "dash") return;
   S.dashKey = key;
   view.dataset.page = "dash";
-  const run = {...ov.run, running:ov.run.running && !ov.collection?.active}, e = ov.env;
+  const run = ov.run, e = ov.env;
   const hero = run.running
     ? `<div class="hero fade">
         <div class="hero-icon">${icon("spark", 28)}</div>
         <div><h2>${run.stopping ? "正在安全停止…" : { run: "正在询价", collect: "正在补收回复", reply: "正在发送回复", "dry-run": "正在试运行" }[run.kind] || "运行中"}：${esc(run.label || "")}</h2>
-        <p>${run.stopping ? "处理完手头这一家就会停下，并生成报告" : "有新回复会自动读取并交给 DeepSeek 解析。后台模式不抢焦点；需要 QQ 前台协助的步骤会暂停并保留进度。"}</p></div>
+        <p>${run.stopping ? (run.committing ? "正在确认最后一条是否发出，不会自动重发。" : "正在退出，保留进度。停止后可手动导出报告。") : esc(run.waiting_reason || "工作机正在执行任务。收集回复需手动启动。")}</p></div>
         <div class="spacer"></div>
         <a class="btn btn-light" href="#/log">${icon("terminal")}查看日志</a>
         <button class="btn btn-light" id="btnStop" ${run.stopping ? "disabled" : ""}>${icon("stop")}安全停止</button>
       </div>`
     : `<div class="hero idle fade">
         <div class="hero-icon">${icon("chat", 28)}</div>
-        <div><h2>${esc(ov.collection?.text || "等待任务")}</h2><p>录入型号和数量，第二台自动询价。发信后需要读取回复时，请点顶部「收集回复」。</p></div>
+        <div><h2>${esc(run.stop_result || ov.collection?.text || "等待任务")}</h2><p>${run.stop_result ? "先恢复自动执行，再手动继续未完成的批次或回复。" : "录入型号和数量，第二台自动询价。发信后需要读取回复时，请点顶部「收集回复」。"}</p></div>
         <div class="spacer"></div>
         <a class="btn btn-light btn-lg" href="#/new">${icon("plus")}新建询价</a>
       </div>`;
@@ -255,8 +260,13 @@ function bindCommon() {
   document.querySelectorAll("[data-href]").forEach((el) => el.addEventListener("click", () => (location.hash = el.dataset.href)));
   const stop = $("#btnStop");
   if (stop) stop.onclick = async () => {
-    if (!confirm("安全停止：程序会做完手头这一家再停，并用已收到的报价生成报告。确定吗？")) return;
-    try { await api("/api/stop", { json: {} }); toast("已发出停止请求"); refreshOverview(); } catch (e) { toast(e.message, "bad"); }
+    if (stopPending) return;
+    stopPending = true;
+    stop.disabled = true;
+    stop.textContent = "正在停止…";
+    try { await api("/api/stop", { json: {} }); toast("已发出停止请求"); }
+    catch (e) { toast("停止未确认，请检查工作机。" + e.message, "bad"); }
+    finally { stopPending = false; S.dashKey = null; await refreshOverview(); }
   };
   const br = $("#btnBrowser");
   if (br) br.onclick = async () => {
@@ -416,7 +426,8 @@ function updateNewPageState() {
     + item(e.deepseek.ok, "DeepSeek 已配置", "请在项目文件夹的 .env 里填写 DEEPSEEK_API_KEY")
     + item(ov.runtime?.dedicated_worker || !ov.run.running, ov.runtime?.dedicated_worker ? "任务由第二台依次自动执行" : "没有其他询价在运行", "请等当前运行结束，或先安全停止")
     + (e.browser.code==='verification' ? '<div class="notice">第二台的网站需要人工完成验证码。提交后会保留任务并等待，不会反复搜索。</div>' : '');
-  btn.disabled = S.submitting || (!ov.runtime?.dedicated_worker && ov.run.running) || (!S.dryRun && (!e.qq.ok || !qqReady || !ov.runtime?.allow_send));
+  if (ov.runtime?.manual) list.innerHTML += item(false, "工作机已暂停", "请先恢复自动执行。");
+  btn.disabled = S.submitting || !!ov.runtime?.manual || ov.run.stopping || (!ov.runtime?.dedicated_worker && ov.run.running) || (!S.dryRun && (!e.qq.ok || !qqReady || !ov.runtime?.allow_send));
   btn.innerHTML = S.submitting ? '正在提交…' : `${icon("play")}${S.dryRun ? "开始试运行" : ov.runtime?.dedicated_worker ? "提交并由第二台询价" : "开始询价"}`;
 }
 

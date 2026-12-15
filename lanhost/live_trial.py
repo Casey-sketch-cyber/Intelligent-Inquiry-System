@@ -90,7 +90,7 @@ class TrialBudget:
             self.uins.add((part, str(uin)))
         self.active = {"part": part, "company": company, "invoked": False}
 
-    def send(self, original, win, text, *, expect_chat=None, company=None):
+    def send(self, original, win, text, *, expect_chat=None, company=None, **controls):
         from inquiry.identity import SendUncertainError
         from inquiry.qq import DesktopDeferred
         if time.monotonic() >= self.deadline:
@@ -109,7 +109,7 @@ class TrialBudget:
         self.attempts.append(record)
         write_json(self.folder / "send-attempts.json", self.attempts)
         try:
-            result = original(win, text, expect_chat=expect_chat, company=company)
+            result = original(win, text, expect_chat=expect_chat, company=company, **controls)
         except DesktopDeferred:
             record["state"] = "not_sent_desktop_deferred"
             write_json(self.folder / "send-attempts.json",self.attempts)
@@ -243,8 +243,8 @@ def run_trial(root, cfg, permit):
                   "state": "running", "max_text_sends": permit.get("max_total", 3), "card_sending": False, "auto_reply": False}
         write_json(folder / "result.json", result)
 
-        def guarded_text(win, text, *, expect_chat=None, company=None):
-            return budget.send(original_text, win, text, expect_chat=expect_chat, company=company)
+        def guarded_text(win, text, *, expect_chat=None, company=None, **controls):
+            return budget.send(original_text, win, text, expect_chat=expect_chat, company=company, **controls)
 
         def no_images(*args, **kwargs):
             raise ValueError("Card/image sending is outside this text-only trial")

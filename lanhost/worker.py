@@ -24,10 +24,13 @@ def state(cfg):
     from ui import server
     from lanhost import live_trial
     trial = live_trial.active_status()
-    busy = server.run_state()["running"] or trial["trial_running"]
+    run = server.run_state()
+    busy = run["running"] or trial["trial_running"]
     return {"worker_id": cfg["worker_id"], "name": cfg["name"], "online": True,
             "allow_send": isolation.ALLOW_SEND, "manual": isolation.MANUAL.is_set(),
             "manual_ready": isolation.MANUAL.is_set() and not busy,
+            "stopping": run.get("stopping", False), "committing": run.get("committing", False),
+            "stop_result": run.get("stop_result"), "stop_ack": run.get("stop_ack", False),
             "running": busy, "text": "授权实发送测试进行中" if trial["trial_running"] else ("常规实发已开放" if isolation.ALLOW_SEND else "常规发送已锁定"),
             "collection": collection.status(),
             "website_alert": WEBSITE_ALERTS.status() if WEBSITE_ALERTS else None,
@@ -101,13 +104,19 @@ def handler(cfg):
             except (ValueError, TypeError) as exc:
                 return 409, {"Content-Type": "application/json"}, json.dumps({"error":str(exc)}, ensure_ascii=False).encode()
         if method == "POST" and path in ("/api/worker/pause", "/api/worker/resume"):
-            if path.endswith("/resume") and live_trial.active_status()["trial_running"]:
-                return 409, {"Content-Type": "application/json"}, '{"error":"授权测试仍在执行，请先暂停并等待空闲"}'.encode()
-            if path.endswith("/pause") and live_trial.active_status()["trial_running"]:
-                from ui import server
-                server.STOP_FILE.write_text("stop", encoding="utf-8")
-            target = "/api/vm/" + path.rsplit("/", 1)[-1]
-            return request_handler(method, target, body, content_type)
+            from ui import server
+            with server.SPAWN_LOCK:
+                if live_trial.active_status()["trial_running"]:
+                    if path.endswith("/resume"):
+                        return 409, {"Content-Type": "application/json"}, '{"error":"授权测试仍在执行，请先暂停并等待空闲"}'.encode()
+                    server.STOP_FILE.write_text("stop", encoding="utf-8")
+                elif path.endswith("/pause"):
+                    return request_handler(method, "/api/stop", body, content_type)
+                target = "/api/vm/" + path.rsplit("/", 1)[-1]
+                result = request_handler(method, target, body, content_type)
+                if path.endswith("/resume") and result[0] == 200:
+                    server.RUN["stop_result"] = None
+                return result
         if method == "POST" and route == "/api/worker/live-trial":
             try:
                 result = live_trial.start_remote(ROOT, cfg, json.loads(body))

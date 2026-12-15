@@ -5,7 +5,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from inquiry import runtime, db, isolation, collection, jobs, browser
 from ui import server, service
@@ -20,7 +20,16 @@ def main():
         settings=folder/'settings.toml'
         settings.write_text((runtime.ROOT/'settings.example.toml').read_text(encoding='utf-8'),encoding='utf-8')
         env={key:{'ok':True,'text':'已就绪'} for key in ('qq','browser','deepseek','card')}
-        with patch.object(db,'DB_PATH',folder/'test.db'),patch.object(collection,'STATE_FILE',folder/'collection.json'),patch.object(server,'SETTINGS_FILE',settings),patch.object(isolation,'ENABLED',True),patch.object(isolation,'MODE','worker'),patch.object(isolation,'ALLOW_SEND',True),patch.object(server,'run_state',return_value={'running':False,'stopping':False}),patch.object(server,'env_status',return_value=env),patch('inquiry.qq.send_text',side_effect=AssertionError('No QQ in browser smoke')),patch.object(server,'spawn',side_effect=AssertionError('No executors in browser smoke')):
+        run = dict(proc=None, kind="run", label="模拟批次", started=1)
+        with (patch.object(db, "DB_PATH", folder / "test.db"),
+              patch.object(collection, "STATE_FILE", folder / "collection.json"),
+              patch.multiple(server, SETTINGS_FILE=settings, RUN=run, STOP_FILE=folder / "stop.flag",
+                             LOCK_FILE=folder / "runner.lock"),
+              patch.multiple(isolation, ENABLED=True, MODE="worker", ALLOW_SEND=True, MANUAL=threading.Event()),
+              patch("inquiry.selfcheck.latest", return_value={"ok": True, "text": "自检通过"}),
+              patch.object(server, "env_status", return_value=env),
+              patch("inquiry.qq.send_text", side_effect=AssertionError("浏览器验收禁止发送")),
+              patch.object(server, "spawn", side_effect=AssertionError("浏览器验收禁止启动执行器"))):
             httpd=service.bind_server(server.app,0)
             threading.Thread(target=httpd.serve_forever,daemon=True).start()
             try:
@@ -63,9 +72,22 @@ def main():
                     page.locator('[data-cancel-job]').click()
                     expect(page.get_by_text('任务 #1、#2、#3 · 已停止',exact=False)).to_be_visible()
                     assert jobs.recent()[0]['status']=='stopped'
+                    proc = Mock(returncode=0)
+                    proc.poll.return_value = None
+                    run["proc"] = proc
+                    page.evaluate("refreshOverview()")
+                    page.locator("#btnStop").click()
+                    expect(page.locator("#btnStop")).to_be_disabled()
+                    expect(page.locator(".hero h2")).to_contain_text("正在安全停止")
+                    page.reload()
+                    expect(page.locator("#btnStop")).to_be_disabled()
+                    proc.poll.return_value = 0
+                    page.evaluate("refreshOverview()")
+                    expect(page.locator(".hero h2")).to_have_text("已停止")
+                    assert not server.STOP_FILE.exists()
                     assert not errors,errors
                     b.close()
-                (output/'ui-result.json').write_text(json.dumps({'passed':True,'checks':['正常新建批次','默认每型号三家','任务即时展示','采集独立暂停','批次取消','无网页脚本错误'],'actual_qq_sends':0},ensure_ascii=False,indent=2),encoding='utf-8')
+                (output/'ui-result.json').write_text(json.dumps({'passed':True,'checks':['正常新建批次','默认每型号三家','任务即时展示','采集独立暂停','批次取消','停止中刷新页面仍禁用停止按钮','无网页脚本错误'],'actual_qq_sends':0},ensure_ascii=False,indent=2),encoding='utf-8')
                 print('Normal inquiry browser smoke passed; actual QQ sends: 0.')
             finally:
                 httpd.shutdown();httpd.server_close()

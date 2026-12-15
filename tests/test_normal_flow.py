@@ -122,7 +122,10 @@ class NormalFlowTest(test_lan.LanTest):
     def test_exception_after_send_invocation_is_uncertain_not_retryable_failure(self):
         runner=Runner([]);runner.win=Mock();task=Task(db.create_task('TEST',5000),'TEST',5000,'TEST 5000')
         row={'company':'测试公司','qqs':[{'uin':'12345'}]}
-        with patch.object(runner,'wait_rate_limit',return_value=True),patch.object(runner,'open_chat',return_value='chat'),patch.object(qq,'wait_layout_stable'),patch.object(qq,'verify_supplier'),patch.object(qq,'read_messages',return_value=[]),patch.object(qq,'send_text',side_effect=RuntimeError('after invocation')),patch.object(runner,'cleanup_draft'):
+        def interrupted(*args, before_send, **kwargs):
+            before_send()
+            raise RuntimeError('after invocation')
+        with patch.object(runner,'wait_rate_limit',return_value=True),patch.object(runner,'open_chat',return_value='chat'),patch.object(qq,'wait_layout_stable'),patch.object(qq,'verify_supplier'),patch.object(qq,'read_messages',return_value=[]),patch.object(qq,'send_text',side_effect=interrupted),patch.object(runner,'cleanup_draft'):
             self.assertFalse(runner.inquire(task,row))
         self.assertTrue(runner._stop)
         self.assertEqual(db.suppliers(task.id)[0]['status'],'send_uncertain')

@@ -398,11 +398,17 @@ function renderConnection(s){
   el('sendMode').textContent=online?(s.trial_running?'授权真实测试中':s.allow_send?'常规实发已开放':'常规发送已锁定'):(mode?.allow_send?'常规实发已开放 · 连接待恢复':'实发状态待确认');
   el('enableSending').hidden=!!mode?.allow_send;
   el('enableSending').disabled=!online||!s.manual_ready||busy;
-  el('collectReplies').disabled=!online||busy||!!s.collection?.pending;
+  el('collectReplies').disabled=!online||busy||s.manual||!!s.collection?.pending;
   el('pauseCollectReplies').disabled=!online||busy||!s.collection?.pending;
   el('resume').disabled=!online||busy||s.trial_running||s.manual&&!s.manual_ready;
-  el('pause').disabled=!online||busy;
+  el('pause').disabled=!online||busy||!!s.stopping;
+  el('pause').textContent=s.stopping?'正在停止…':'停止全部操作';
   el('note').textContent=online?(s.manual?(s.manual_ready?'全部自动操作已暂停。完成 QQ 和网站登录后，可在本机点「恢复自动执行」。':'正在停止操作，请等到已暂停后再处理登录。'):s.trial_running?'第二台正在执行限定测试。':s.running?(s.collection?.active?'正在第二台读取供应商回复；此操作不会重新发送询价。':'第二台正在执行任务。可在本机继续提交新批次，系统依次处理。'):(s.collection?.text||'等待任务')+'。在本机新建询价，第二台自动执行；点「收集回复」读取一轮，完成后停止。'):knownPaired?'已保存的连接文件仍在，连接恢复后继续使用当前页面。断线不代表工作机上的任务已停止，请先确认状态再提交。':'办公电脑管理任务，第二台操作 QQ。两台都需保持开机联网。';
+  if(online&&s.stopping){
+    el('note').textContent=s.committing?'正在停止，正在确认最后一条是否发出。':s.stop_ack?'工作机已收到停止请求，正在退出。':'正在停止，等待工作机确认。';
+  }else if(online&&s.manual_ready&&s.stop_result){
+    el('note').textContent=s.stop_result+'。全部自动操作已暂停。恢复后请手动继续批次或回复，需要收集时重新点击「收集回复」。';
+  }
   el('connectionProblem').hidden=online||knownPaired===false;
   el('connectionTitle').textContent=knownPaired?'QQ 工作机暂时无法连接，正在自动重连':'暂时无法检查工作机连接';
   el('connectionDetail').textContent=s.error||'请检查第二台是否开机联网，QQ 工作机程序是否正在运行。';
@@ -422,16 +428,22 @@ function refresh(){
   refreshing=(async()=>{const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),12000);try{
     const r=await fetch('/api/lan/status',{signal:abort.signal,cache:'no-store'}),s=await r.json();
     if(!r.ok)throw Error(s.error||'连接状态不可用');
-    renderConnection(s);
+    if(!busy)renderConnection(s);
   }catch(e){renderConnection({online:false,error:e.name==='AbortError'?'连接检查超时，正在重试；已保存的配对不会丢失。':e.message})}
   finally{clearTimeout(timer);refreshing=null}})();
   return refreshing;
 }
-async function action(fn){if(busy)return;busy=true;el('feedback').textContent='';try{await fn()}catch(e){el('feedback').textContent=e.message}finally{busy=false;await refresh()}}
+async function action(fn){if(busy)return;busy=true;el('feedback').textContent='';try{await fn()}catch(e){el('feedback').textContent=e.message}finally{if(refreshing)await refreshing;busy=false;await refresh()}}
 el('import').onclick=()=>action(async()=>{const f=el('connection').files[0];if(!f||f.size>65536)throw Error('请选择有效的工作机连接 JSON 文件');await call('/api/lan/import',JSON.parse(await f.text()));el('connection').value=''});
 el('retryConnection').onclick=()=>refresh();
 el('changeConnection').onclick=()=>{editingConnection=!editingConnection;el('welcome').hidden=!editingConnection};
-for(const name of ['pause','resume'])el(name).onclick=()=>action(()=>call('/api/lan/'+name));
+el('resume').onclick=()=>action(()=>call('/api/lan/resume'));
+el('pause').onclick=()=>action(async()=>{
+  el('pause').disabled=el('resume').disabled=true;
+  el('pause').textContent='正在停止…';
+  el('note').textContent='正在停止询价、回复发送和收集。';
+  await call('/api/lan/pause');
+});
 let collectRequest=null;el('collectReplies').onclick=()=>action(async()=>{collectRequest ||= crypto.randomUUID();await call('/api/collection',{action:'start',request_id:collectRequest});collectRequest=null});el('pauseCollectReplies').onclick=()=>action(()=>call('/api/collection',{action:'pause'}));
 el('enableSending').onclick=()=>action(async()=>{if(!confirm('开放后，在本机确认提交的询价及回复会由第二台真实发送。是否开放？'))return;await call('/api/lan/sending',{enabled:true})});
 el('build').onclick=()=>action(async()=>{el('build').disabled=true;el('buildResult').textContent='正在准备离线材料和校验清单，请稍候…';try{const r=await call('/api/lan/package',{with_data:el('withData').checked});el('buildResult').textContent='已生成：'+r.path+(r.private_migration?'\n含本企业私有配置和历史，请勿分发给其他客户。':'')}finally{el('build').disabled=false}});

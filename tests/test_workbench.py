@@ -2,7 +2,7 @@
 import json
 import time
 import uuid
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from test_reliability import IsolatedTest, message
 from inquiry import analysis, db, dispatch, jobs, llm, qq, workbench
@@ -160,7 +160,8 @@ class OutboxTests(IsolatedTest):
         with patch.object(qq, "open_recent", return_value=True), patch.object(qq, "verify_supplier"), patch.object(qq, "send_text") as send:
             self.assertTrue(dispatch.process_one(object(), {}))
             self.assertFalse(dispatch.process_one(object(), {}))
-        send.assert_called_once_with(send.call_args[0][0], "请报实价", expect_chat=item["chat_name"], company=item["company"])
+        send.assert_called_once_with(send.call_args[0][0], "请报实价", expect_chat=item["chat_name"], company=item["company"],
+                                     cancelled=ANY, before_send=ANY)
         self.assertEqual(workbench.outbox_for(sid)[0]["status"], "sent")
         self.assertEqual(db.messages(sid, "out")[-1], item["content"])
 

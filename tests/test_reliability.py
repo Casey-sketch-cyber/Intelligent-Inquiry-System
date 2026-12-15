@@ -30,6 +30,8 @@ class IsolatedTest(unittest.TestCase):
         self.path = Path(self.temp.name)
         for target, value in [
             ("inquiry.db.DB_PATH", self.path / "test.db"),
+            ("inquiry.collection.STATE_FILE", self.path / "collection.json"),
+            ("ui.server.RUN", {"proc": None, "kind": None, "label": None, "started": None}),
             ("inquiry.runner.STOP_FILE", self.path / "stop.flag"),
             ("inquiry.report.REPORT_DIR", self.path / "reports"),
             ("ui.server.LOCK_FILE", self.path / "runner.lock"),
@@ -231,7 +233,7 @@ class HistoryTests(IsolatedTest):
             nonlocal index
             index = min(2, index + 1) if direction == "down" else max(0, index - 1)
         with patch.object(qq, "recent_contacts", side_effect=lambda w: pages[index]), \
-             patch.object(qq, "_click_recent", side_effect=lambda w, n: any(c["name"] == n for c in pages[index])), \
+             patch.object(qq, "_click_recent", side_effect=lambda w, n, cancelled: any(c["name"] == n for c in pages[index])), \
              patch.object(qq, "scroll_region", side_effect=scroll):
             self.assertTrue(qq.open_recent(object(), "目标"))
 

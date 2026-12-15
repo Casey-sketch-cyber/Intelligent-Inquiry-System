@@ -121,10 +121,14 @@ class Runner:
 
     # ---------- 安全停止 ----------
     def stop_requested(self) -> bool:
-        """Ctrl+C 或 `main.py --stop`（建 stop.flag）都只是"请求停止"：做完手头这一步再停，不会停在发送一半。"""
+        """配对工作机由服务在执行器退出后清理停止标记。"""
         if not self._stop and STOP_FILE.exists():
+            from . import isolation
             try:
-                STOP_FILE.unlink()
+                if isolation.ENABLED and isolation.MODE == "worker":
+                    STOP_FILE.with_suffix(".ack").touch()
+                else:
+                    STOP_FILE.unlink()
             except OSError:
                 pass
             self._stop = True
@@ -173,6 +177,8 @@ class Runner:
 
         if self.parts and not self.resume and not self.collect:
             self.send_only = True
+        if self.send_only and self.stop_requested():
+            return None
         if (isolation.ENABLED and isolation.MODE == "worker" and self.send_only
                 and not self.dry_run and not self.collect):
             selfcheck.require_ready()
@@ -230,11 +236,12 @@ class Runner:
                 self.next_search = None
                 if tabs is not None:
                     tabs.close_all()
-            if self._stop:
-                log("已停止询价，用已有数据出报告")
             for t in self.tasks:
                 if not t.done:
                     db.finish_task(t.id, "stopped")
+            if self.stop_requested() and isolation.MODE == "worker":
+                log("已停止，保留现有数据，可在工作台手动导出报告")
+                return None
             if self.dry_run:
                 return None
             path = report.build([t.id for t in self.tasks])
@@ -502,7 +509,8 @@ class Runner:
             db.save_supplier_qq_link(t.id, company, row["qqs"][0])
         return self._await_qq_launch(
             company, dedicated=dedicated,
-            launch=lambda before_launch: icnet.launch_qq(self.page, row, before_launch=before_launch),
+            launch=lambda before_launch: icnet.launch_qq(self.page, row, before_launch=before_launch,
+                                                        cancelled=self.stop_requested),
         )
 
     def _await_qq_launch(self, company: str, *, launch, dedicated: bool, direct: bool = False) -> str:
@@ -515,15 +523,15 @@ class Runner:
                 raise icnet.TemporarySessionRefused(message)
 
         def before_launch():
+            if self.stop_requested():
+                raise qq.DesktopDeferred("工作机已暂停，未打开 QQ 会话")
             if not dedicated:
                 qq.require_assisted_foreground(self.win)
-            elif direct and self.stop_requested():
-                raise qq.DesktopDeferred("工作机已暂停，未打开 QQ 会话")
 
         try:
             before = qq.current_chat_name(self.win)
             jump = launch(before_launch)
-            origin = icnet.settle_origin(jump)
+            origin = icnet.settle_origin(jump, cancelled=self.stop_requested)
             if dedicated:
                 from lanhost.support import confirm_qq_dialog
                 if confirm_qq_dialog(cancelled=self.stop_requested,opened=lambda:bool((current:=qq.current_chat_name(self.win))) and current!=before):
@@ -588,15 +596,15 @@ class Runner:
             db.update_supplier(sid, status="waiting_search", error=str(e))
             raise
         if not ready:
-            db.update_supplier(sid, status="skipped", error="发送前收到停止请求")
+            db.update_supplier(sid, status="waiting_search", error="发送前收到停止请求")
             return False
         company = row["company"]
         name = None
         invoked = False
         try:
             name = self.open_chat(t, row)
-            qq.wait_layout_stable(self.win)
-            qq.verify_supplier(self.win, company, name)
+            qq.wait_layout_stable(self.win, cancelled=self.stop_requested)
+            qq.verify_supplier(self.win, company, name, cancelled=self.stop_requested)
             if isolation.ENABLED and isolation.MODE == "worker":
                 selfcheck.require_open_pane(win=self.win)
             before_messages = qq.read_messages(self.win)
@@ -613,12 +621,16 @@ class Runner:
                     break
             if not already:
                 if self.stop_requested():
-                    db.update_supplier(sid, status="skipped", chat_name=name, error="发送前收到停止请求")
+                    db.update_supplier(sid, status="waiting_search", chat_name=name, error="发送前收到停止请求")
                     return False
-                dispatch.record_attempt(sid, "inquiry")
-                db.update_supplier(sid, status="sending", chat_name=name, attempted_at=time.time())
-                invoked = True
-                qq.send_text(self.win, t.text, expect_chat=name, company=company)
+
+                def commit_inquiry():
+                    nonlocal invoked
+                    dispatch.begin_send(sid, "inquiry", self.stop_requested, chat=name)
+                    invoked = True
+
+                qq.send_text(self.win, t.text, expect_chat=name, company=company,
+                             cancelled=self.stop_requested, before_send=commit_inquiry)
         except icnet.SearchCancelled as e:
             db.update_supplier(sid, status="waiting_search", error=str(e))
             return False
@@ -626,6 +638,9 @@ class Runner:
             db.update_supplier(sid, status="waiting_search", error=str(e))
             raise
         except (qq.DesktopDeferred, selfcheck.SelfcheckDeferred) as e:
+            if self.stop_requested():
+                db.update_supplier(sid, status="waiting_search", chat_name=name, error="已停止，未发送")
+                return False
             prior = db.supplier(sid)
             db.update_supplier(sid, status="waiting_desktop", chat_name=name or prior.get("chat_name"), error=str(e)[:300])
             if prior.get("error") != str(e)[:300]:
@@ -678,7 +693,7 @@ class Runner:
                                    sent_at=qq.parse_qq_time(original_message.get("time", "")) or now)
             else:
                 for _ in range(8):
-                    if qq.current_chat_name(self.win) != name:
+                    if self.stop_requested() or qq.current_chat_name(self.win) != name:
                         break
                     sent = [m for m in qq.read_messages(self.win) if m["self"] and m.get("id")
                             and m["id"] not in before_ids and normalized(m["text"]) == normalized(t.text)]
@@ -692,14 +707,16 @@ class Runner:
             try:
                 if not self.wait_rate_limit():
                     raise qq.DesktopDeferred("已停止，名片未发送")
-                dispatch.record_attempt(sid, "card")
-                qq.send_image(self.win, str(self.card_image), expect_chat=name, company=company)
+                qq.send_image(self.win, str(self.card_image), expect_chat=name, company=company,
+                              cancelled=self.stop_requested,
+                              before_send=lambda: dispatch.begin_send(sid, "card", self.stop_requested))
                 db.add_message(sid, "out", "[名片]")
+                db.update_supplier(sid, error=None)
             except Exception as e:
                 self.cleanup_draft(name, None)
-                notes.append(f"名片没发出去：{e}")
+                notes.append(f"名片结果待核实：{e}" if isinstance(e, SendUncertainError) else f"名片未发送：{e}")
                 db.update_supplier(sid, error="；".join(notes))
-                log(f"  ! {company}：询价已发，但名片没发出去：{e}")
+                log(f"  ! {company}：询价已发，{notes[-1]}")
                 if isinstance(e, SendUncertainError):
                     incidents.record("send_uncertain", "inquiry_send", severity="error", task_id=t.id, supplier_id=sid, error=e)
                 elif isinstance(e, SupplierIdentityError):

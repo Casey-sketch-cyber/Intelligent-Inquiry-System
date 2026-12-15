@@ -210,13 +210,13 @@ def verify_supplier(win, company: str, expect_chat: str, *, timeout=4.0, cancell
         time.sleep(0.2)
 
 
-def verify_bound_history(win, name, inquiry_text, anchor_id, sent_at):
+def verify_bound_history(win, name, inquiry_text, anchor_id, sent_at, *, cancelled=lambda: False):
     """回复前验证原询价的消息锚点，避免仅凭同名会话发错收件人。"""
     verify = [m for m in read_messages(win) if m.get("id") == anchor_id and m.get("self")
               and _norm(m.get("text", "")) == _norm(inquiry_text)] if anchor_id else []
     if not verify:
         try:
-            read_inquiry_history(win, name, inquiry_text, anchor_id, sent_at)
+            read_inquiry_history(win, name, inquiry_text, anchor_id, sent_at, cancelled=cancelled)
         except Exception as e:
             raise DesktopDeferred("暂未确认绑定会话的原询价，请在 QQ 打开对应会话并补收后继续") from e
     if current_chat_name(win) != name:
@@ -229,9 +229,20 @@ def editor_of(win):
     return find(win, "ExEditor-qq-msg-editor")
 
 
-def pause(lo: float, hi: float):
-    """像人一样随机停一下。"""
-    time.sleep(random.uniform(lo, hi))
+def _check_stop(cancelled):
+    if cancelled():
+        raise DesktopDeferred("已停止，未点击发送")
+
+
+def pause(lo: float, hi: float, cancelled=lambda: False):
+    """提交前的等待可随时停止。"""
+    remaining = random.uniform(lo, hi)
+    while remaining > 0:
+        _check_stop(cancelled)
+        step = min(remaining, .2)
+        time.sleep(step)
+        remaining -= step
+    _check_stop(cancelled)
 
 
 def _root_at(x: int, y: int) -> int:
@@ -243,13 +254,14 @@ def _inside(r, x: int, y: int) -> bool:
     return r.left < x < r.right and r.top < y < r.bottom
 
 
-def human_click(win, ctrl, before_click=None) -> bool:
+def human_click(win, ctrl, before_click=None, cancelled=lambda: False) -> bool:
     """真实移动鼠标到控件上（中心附近随机一点）再点击。
 
     点击前确认这个位置最上层是 QQ 窗口、控件还在原位（界面刚加载时按钮会挪位置）；
     被别的窗口挡住或一直对不准就不点，返回 False。
     """
     for _ in range(3):
+        _check_stop(cancelled)
         require_assisted_foreground(win)
         r = ctrl.BoundingRectangle
         if r.width() <= 0 or r.height() <= 0:
@@ -259,21 +271,22 @@ def human_click(win, ctrl, before_click=None) -> bool:
         if _root_at(x, y) != win.NativeWindowHandle:
             return False
         auto.MoveTo(x, y, moveSpeed=random.uniform(1.5, 2.5))
-        pause(0.15, 0.35)
+        pause(0.15, 0.35, cancelled)
+        require_assisted_foreground(win)
         if _root_at(x, y) == win.NativeWindowHandle and _inside(ctrl.BoundingRectangle, x, y):
             if before_click:
                 before_click()
-            require_assisted_foreground(win)
             auto.Click(x, y)
             return True
     return False
 
 
-def wait_layout_stable(win, timeout: float = 6) -> None:
+def wait_layout_stable(win, timeout: float = 6, *, cancelled=lambda: False) -> None:
     """会话刚打开时右侧资料栏是后加载的，会把输入框和发送按钮挤到别处；等发送按钮位置连续 1 秒不变。"""
     end = time.time() + timeout
     last, since = None, time.time()
     while time.time() < end:
+        _check_stop(cancelled)
         btn = find(win, "send-msg", auto.ControlType.ButtonControl)
         r = btn.BoundingRectangle if btn else None
         cur = (r.left, r.top, r.right, r.bottom) if r else None
@@ -305,53 +318,64 @@ def _ready_editor(win, expect_chat: str):
     return editor
 
 
-def _focus_editor(win, editor):
-    if not human_click(win, editor):
+def _focus_editor(win, editor, cancelled=lambda: False):
+    if not human_click(win, editor, cancelled=cancelled):
         raise DesktopDeferred("QQ 输入框被遮挡，等待前台协助")
-    pause(0.4, 1.0)
+    pause(0.4, 1.0, cancelled)
 
 
-def _paste_and_send(win, expect_chat: str, put_clipboard, what: str, company: str):
+def _paste_and_send(win, expect_chat: str, put_clipboard, what: str, company: str, *,
+                    cancelled=lambda: False, before_send=lambda: None):
     """把内容放进剪贴板 → Ctrl+V → 确认输入框有内容 → 点发送 → 确认输入框清空。"""
     from . import isolation
     isolation.check_sending()
     ensure_foreground(win)
-    verify_supplier(win, company, expect_chat)
+    verify_supplier(win, company, expect_chat, cancelled=cancelled)
+    _check_stop(cancelled)
     put_clipboard()
     if current_chat_name(win) != expect_chat:
         raise RuntimeError(f"粘贴{what}前会话被切换，已取消发送")
     ensure_foreground(win)
+    _check_stop(cancelled)
     auto.SendKeys("{Ctrl}v", waitTime=0.2)
     end = time.time() + 5
     while True:
+        _check_stop(cancelled)
         editor = editor_of(win)
         if editor is not None and "is-empty" not in editor.ClassName:
             break
         if time.time() > end:
             raise RuntimeError(f"粘贴{what}后输入框仍为空，发送失败")
         time.sleep(0.3)
-    pause(1.0, 2.5)  # 粘贴后"检查一下"再发
-    _click_send(win, expect_chat, what, company)
+    pause(1.0, 2.5, cancelled)
+    _click_send(win, expect_chat, what, company, cancelled=cancelled, before_send=before_send)
 
 
-def _click_send(win, expect_chat: str, what: str, company: str):
+def _click_send(win, expect_chat: str, what: str, company: str, *,
+                cancelled=lambda: False, before_send=lambda: None):
     """只点一次并确认结果；不确定时不重发。"""
     from . import isolation
     isolation.check_sending()
     for attempt in range(1):
         if current_chat_name(win) != expect_chat:
             raise RuntimeError(f"发送{what}前会话被切换，已取消（输入框里可能残留内容）")
-        wait_layout_stable(win, timeout=3)
-        verify_supplier(win, company, expect_chat)
+        wait_layout_stable(win, timeout=3, cancelled=cancelled)
+        verify_supplier(win, company, expect_chat, cancelled=cancelled)
         btn = find(win, "send-msg", auto.ControlType.ButtonControl)
         if btn is None:
             incidents.record("uia_control_missing", "qq_controls", severity="warning", extra={"control": "send_button"})
             raise RuntimeError("找不到发送按钮")
-        verify = lambda: verify_supplier(win, company, expect_chat)
+        def verify():
+            verify_supplier(win, company, expect_chat, cancelled=cancelled)
+            isolation.check_sending()
+            _check_stop(cancelled)
+            before_send()
+
         try:
-            if not human_click(win, btn, before_click=verify):
+            if not human_click(win, btn, before_click=verify, cancelled=cancelled):
+                invoke = btn.GetInvokePattern()
                 verify()
-                btn.GetInvokePattern().Invoke()
+                invoke.Invoke()
         except (SupplierIdentityError, DesktopDeferred):
             raise
         except Exception as e:
@@ -366,7 +390,6 @@ def _click_send(win, expect_chat: str, what: str, company: str):
                 return
         if editor is None:
             raise SendUncertainError("点击发送后无法读取输入框，发送结果待核实；不要自动重发")
-        pause(0.5, 1.0)
     raise SendUncertainError(f"已点击发送但未确认结果，请核实 QQ 中的{what}；不自动重发")
 
 
@@ -389,7 +412,8 @@ def clear_editor(win, expect_chat: str) -> bool:
         return False
 
 
-def send_text(win, text: str, expect_chat: str, *, company: str) -> None:
+def send_text(win, text: str, expect_chat: str, *, company: str,
+              cancelled=lambda: False, before_send=lambda: None) -> None:
     """在当前会话里发送 text：点输入框 → 粘贴 → 点"发送"，步骤间随机停顿。
 
     发送前确认会话名等于 expect_chat，不对就抛异常、不发送。
@@ -397,7 +421,7 @@ def send_text(win, text: str, expect_chat: str, *, company: str) -> None:
     """
     from . import isolation
     isolation.check_sending()
-    verify_supplier(win, company, expect_chat)
+    verify_supplier(win, company, expect_chat, cancelled=cancelled)
     editor = editor_of(win)
     if editor is None:
         raise EditorUnavailable("QQ 输入框暂不可读")
@@ -411,11 +435,15 @@ def send_text(win, text: str, expect_chat: str, *, company: str) -> None:
     if value is not None and invoke is not None and not value.IsReadOnly:
         if "is-empty" not in editor.ClassName and _norm(editor_text(editor)) != _norm(text):
             raise DesktopDeferred("QQ 输入框中有其他草稿，已保留，暂不发送")
-        verify_supplier(win, company, expect_chat)
+        verify_supplier(win, company, expect_chat, cancelled=cancelled)
+        _check_stop(cancelled)
         value.SetValue(text)
         if _norm(editor_text(editor)) != _norm(text):
             raise DesktopDeferred("QQ 后台填入内容未能确认，暂不发送")
-        verify_supplier(win, company, expect_chat)
+        verify_supplier(win, company, expect_chat, cancelled=cancelled)
+        isolation.check_sending()
+        _check_stop(cancelled)
+        before_send()
         try:
             invoke.Invoke()
             for _ in range(10):
@@ -430,16 +458,17 @@ def send_text(win, text: str, expect_chat: str, *, company: str) -> None:
         raise SendUncertainError("后台已请求发送，但未确认输入框清空，请核实 QQ")
     require_assisted_foreground(win)
     editor = _ready_editor(win, expect_chat)
-    pause(0.8, 2.0)  # 看一眼会话再动手
-    wait_layout_stable(win)
+    pause(0.8, 2.0, cancelled)
+    wait_layout_stable(win, cancelled=cancelled)
     editor = editor_of(win) or editor
     if "is-empty" not in editor.ClassName:
         if _norm(editor_text(editor)) == _norm(text):
-            _click_send(win, expect_chat, "文字", company)
+            _click_send(win, expect_chat, "文字", company, cancelled=cancelled, before_send=before_send)
             return
         raise RuntimeError("输入框里已有其他内容（可能是你正在打字），已取消发送")
-    _focus_editor(win, editor)
-    _paste_and_send(win, expect_chat, lambda: auto.SetClipboardText(text), "文字", company)
+    _focus_editor(win, editor, cancelled)
+    _paste_and_send(win, expect_chat, lambda: auto.SetClipboardText(text), "文字", company,
+                    cancelled=cancelled, before_send=before_send)
 
 
 def set_clipboard_image(path: str) -> None:
@@ -466,18 +495,20 @@ def set_clipboard_image(path: str) -> None:
         win32clipboard.CloseClipboard()
 
 
-def send_image(win, path: str, expect_chat: str, *, company: str) -> None:
+def send_image(win, path: str, expect_chat: str, *, company: str,
+               cancelled=lambda: False, before_send=lambda: None) -> None:
     """在当前会话里发送一张图片（粘贴图片再点发送）。"""
     from . import isolation
     isolation.check_sending()
-    verify_supplier(win, company, expect_chat)
+    verify_supplier(win, company, expect_chat, cancelled=cancelled)
     editor = _ready_editor(win, expect_chat)
     if "is-empty" not in editor.ClassName:
         raise RuntimeError("输入框里有内容，没有发送图片")
-    pause(1.0, 2.5)
-    wait_layout_stable(win)
-    _focus_editor(win, editor_of(win) or editor)
-    _paste_and_send(win, expect_chat, lambda: set_clipboard_image(path), "图片", company)
+    pause(1.0, 2.5, cancelled)
+    wait_layout_stable(win, cancelled=cancelled)
+    _focus_editor(win, editor_of(win) or editor, cancelled)
+    _paste_and_send(win, expect_chat, lambda: set_clipboard_image(path), "图片", company,
+                    cancelled=cancelled, before_send=before_send)
 
 
 # ---------- 消息列表 ----------
@@ -656,10 +687,11 @@ def read_inquiry_history(win, name: str, inquiry_text: str, anchor_id: str | Non
         raise
 
 
-def _click_recent(win, name: str) -> bool:
+def _click_recent(win, name: str, cancelled=lambda: False) -> bool:
     if current_chat_name(win) == name:
         return True
     for _ in range(3):
+        _check_stop(cancelled)
         item = next((c for c in recent_contacts(win) if c["name"] == name), None)
         if item is None:
             return False
@@ -672,10 +704,11 @@ def _click_recent(win, name: str) -> bool:
             select.Select()
         else:
             require_assisted_foreground(win)
-            if not human_click(win, item["control"]):
+            if not human_click(win, item["control"], cancelled=cancelled):
                 return False
         end = time.time() + 5
         while time.time() < end:
+            _check_stop(cancelled)
             if current_chat_name(win) == name:
                 return True
             time.sleep(0.3)
@@ -686,7 +719,7 @@ def open_recent(win, name: str, cancelled=lambda: False, max_pages: int = 80) ->
     """在整个最近会话列表里查找，覆盖滚出可见范围的供应商。"""
     if cancelled():
         return False
-    if _click_recent(win, name):
+    if _click_recent(win, name, cancelled):
         return True
     try:
         # 先向上找到列表顶部，再完整向下遍历。以名字序列判断翻页，忽略未读变化。
@@ -696,7 +729,7 @@ def open_recent(win, name: str, cancelled=lambda: False, max_pages: int = 80) ->
                 if cancelled():
                     return False
                 contacts = recent_contacts(win)
-                if any(c["name"] == name for c in contacts) and _click_recent(win, name):
+                if any(c["name"] == name for c in contacts) and _click_recent(win, name, cancelled):
                     return True
                 current = tuple(c["name"] for c in contacts)
                 stable = stable + 1 if current == previous else 0

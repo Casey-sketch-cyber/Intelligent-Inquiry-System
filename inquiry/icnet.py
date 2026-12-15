@@ -152,6 +152,17 @@ def check_search_session(context: BrowserContext | SearchTabs, *, cancelled=lamb
         _raise_search_block("verification")
 
 
+def _wait(seconds, cancelled):
+    while seconds > 0:
+        if cancelled():
+            raise SearchCancelled("已停止等待网站")
+        step = min(seconds, .25)
+        time.sleep(step)
+        seconds -= step
+    if cancelled():
+        raise SearchCancelled("已停止等待网站")
+
+
 def search(context: BrowserContext | SearchTabs, part_no: str, page_no: int = 1, *,
            cancelled=lambda: False, source="candidates", wait=True) -> tuple[Page, list[dict]]:
     def check():
@@ -162,15 +173,26 @@ def search(context: BrowserContext | SearchTabs, part_no: str, page_no: int = 1,
     search_pacing.wait_for_search(part_no, page_no, source, check, wait=wait)
     check()
     page = search_page(context, part_no, page_no)
+    check()
     page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    if cancelled():
+        raise SearchCancelled("已停止等待网站")
     _raise_search_block(site_capture.page_kind(page.url))
     if site_capture.is_member_portal(page.url):
         incidents.record("login_required", "search", severity="warning")
         raise MemberPortalRedirect(MEMBER_PORTAL_WAIT_TEXT)
     if _result_part(page.url) != part_no.strip().upper() or _result_page_no(page.url) != page_no:
         raise RuntimeError("IC交易网返回的型号或页码与请求不一致")
-    page.wait_for_selector("#resultList > li", timeout=30000)
-    time.sleep(1)  # 等脚本把混淆用的隐藏元素处理完
+    deadline = time.monotonic() + 30
+    while True:
+        check()
+        try:
+            page.wait_for_selector("#resultList > li", timeout=400)
+            break
+        except PlaywrightTimeoutError:
+            if time.monotonic() >= deadline:
+                raise
+    _wait(1, cancelled)  # 等脚本处理隐藏元素。
     rows = page.evaluate(EXTRACT_JS)
     for r in rows:
         r["page"] = page_no
@@ -317,7 +339,8 @@ def launch_saved_qq(context: BrowserContext | SearchTabs, qq_entry: dict, timeou
         raise
 
 
-def launch_qq(page: Page, row: dict, timeout: float = 20, before_launch=lambda: None) -> Page:
+def launch_qq(page: Page, row: dict, timeout: float = 20, before_launch=lambda: None,
+              cancelled=lambda: False) -> Page:
     """点击这一行的 QQ 头像 -> 弹窗里点"继续唤起QQ" -> 浏览器打开企点跳转页 -> 唤起 QQ。
 
     返回新打开的跳转页。QQ 有没有打开对应会话由调用方在 QQ 那边确认，确认后再 close_quietly(跳转页)；
@@ -333,21 +356,32 @@ def launch_qq(page: Page, row: dict, timeout: float = 20, before_launch=lambda: 
     uin = row["qqs"][0]["uin"]
     icon = li.locator(f'.result_askPrice a.qqicon[inthref*="uin={uin}&"]').locator("visible=true").first
     icon.scroll_into_view_if_needed()
-    time.sleep(random.uniform(0.6, 1.5))
+    _wait(random.uniform(0.6, 1.5), cancelled)
     icon.hover()
-    time.sleep(random.uniform(0.4, 1.0))
+    _wait(random.uniform(0.4, 1.0), cancelled)
     context = page.context
-    with context.expect_page(timeout=timeout * 1000) as new_page_info:
+    opened = []
+    on_page = opened.append
+    context.on("page", on_page)
+    deadline = time.monotonic() + timeout
+    try:
         before_launch()
         icon.click()
-        btn = page.locator("#qq_div button.jixuqq").locator("visible=true")
-        try:
-            btn.first.wait_for(timeout=5000)
-            before_launch()
-            btn.first.click()
-        except PlaywrightTimeoutError:
-            pass  # 网站去掉弹窗时，点头像会直接打开链接
-    return new_page_info.value
+        btn = page.locator("#qq_div button.jixuqq").locator("visible=true").first
+        dialog_deadline = time.monotonic() + 5
+        while not opened:
+            if cancelled():
+                raise SearchCancelled("已停止等待 QQ 跳转")
+            if time.monotonic() >= deadline:
+                raise QQLaunchFailed("等待 QQ 跳转页超时")
+            if time.monotonic() < dialog_deadline and btn.is_visible():
+                before_launch()
+                btn.click()
+                dialog_deadline = 0
+            page.wait_for_timeout(200)  # 让 Playwright 分派新页事件，不重复点击。
+        return opened[0]
+    finally:
+        context.remove_listener("page", on_page)
 
 
 OK_ORIGINS_FILE = DATA_DIR / "qq_launch_origins.json"
@@ -364,11 +398,13 @@ def save_ok_origins(origins: set[str]) -> None:
     OK_ORIGINS_FILE.write_text(json.dumps(sorted(origins), ensure_ascii=False), encoding="utf-8")
 
 
-def settle_origin(jump: Page, wait: float = 4) -> str:
+def settle_origin(jump: Page, wait: float = 4, *, cancelled=lambda: False) -> str:
     """等跳转页走完 wpa.qq.com 的重定向，返回最终停留的域名（浏览器的"打开QQ"确认框按域名记忆）。"""
     end = time.time() + wait
     host = ""
     while time.time() < end:
+        if cancelled():
+            raise SearchCancelled("已停止等待 QQ 跳转")
         try:
             host = urlparse(jump.url).netloc
         except Exception:

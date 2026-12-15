@@ -1,14 +1,33 @@
 """One explicit click collects one frozen set of bound conversations. Never sends."""
+import hashlib
 import json
 import threading
 import time
 import uuid
+
+import win32event
+
 from . import db
 from .runtime import DATA_DIR
 
 STATE_FILE = DATA_DIR / "collection.json"
-LOCK = threading.RLock()
-ACTIVITY = {"active": False}
+
+
+class _StateLock:
+    """服务和收集子进程对同一轮次的读改写互斥，进程被停止时 Windows 自动释放锁。"""
+
+    def __init__(self):
+        key = hashlib.sha256(str(STATE_FILE).casefold().encode()).hexdigest()
+        self.mutex = win32event.CreateMutex(None, False, "TianxinCollection-" + key)
+
+    def __enter__(self):
+        win32event.WaitForSingleObject(self.mutex, win32event.INFINITE)
+
+    def __exit__(self, *_):
+        win32event.ReleaseMutex(self.mutex)
+
+
+LOCK = _StateLock()
 _pump = None
 
 
@@ -54,7 +73,7 @@ def status():
             text += f" · {value['failed']} 家未完整读取"
         return {k: value.get(k) for k in ("id", "started_at", "finished_at", "error")} | {
             "mode": "manual", "phase": phase, "pending": phase in ("queued", "running", "pausing"),
-            "active": ACTIVITY["active"], "eligible": len(records()), "total": total,
+            "active": phase in ("running", "pausing"), "eligible": len(records()), "total": total,
             "processed": done, "failed": value.get("failed", 0), "text": text}
 
 
@@ -76,17 +95,25 @@ def start(request_id, task_ids=None):
 
 
 def pause():
+    request_pause()
+    return status()
+
+
+def request_pause(*, exited=False):
     with LOCK:
         value = options()
         if value["phase"] in ("queued", "running", "pausing"):
-            value["phase"] = "pausing" if ACTIVITY["active"] else "paused"
+            value["phase"] = "paused" if exited or value["phase"] == "queued" else "pausing"
+            if value["phase"] == "paused":
+                value["finished_at"] = time.time()
             save(value)
-        return status()
 
 
-def recover():
+def recover(expected_id=None):
     with LOCK:
         value = options()
+        if expected_id and value.get("id") != expected_id:
+            return
         if value["phase"] in ("queued", "running", "pausing"):
             value.update(phase="interrupted", finished_at=time.time())
         save(value)
@@ -99,7 +126,7 @@ def configure(enabled, hours=None):
     raise ValueError("已改为手动单轮收集，请刷新页面后点击「收集回复」")
 
 
-def process_round():
+def process_round(expected_id=None):
     from . import isolation, qq
     from .runner import Runner, Task
     from ui import server, service
@@ -114,12 +141,12 @@ def process_round():
     try:
         with LOCK:
             value = options()
-            if value["phase"] != "queued":
+            if (value["phase"] != "queued" or (expected_id and value["id"] != expected_id)
+                    or server.STOP_FILE.exists() or isolation.MANUAL.is_set()):
                 return
             run_id = value["id"]
             value.update(phase="running", started_at=time.time())
             save(value)
-            ACTIVITY["active"] = True
         def cancelled():
             state = options()
             return (state.get("id") != run_id or state["phase"] != "running" or isolation.MANUAL.is_set()
@@ -161,7 +188,6 @@ def process_round():
                 current = options()
                 current.update(phase="done" if current["processed"] == len(current["plan"]) else "paused", finished_at=time.time())
                 save(current)
-            ACTIVITY["active"] = False
         lease.close()
 
 
@@ -174,6 +200,18 @@ def start_pump():
         from . import isolation
         def loop():
             while not isolation.DRAINING.wait(1):
-                process_round()
+                if isolation.MODE != "worker":
+                    process_round()
+                    continue
+                from ui import server
+                try:
+                    with server.SPAWN_LOCK:
+                        state = options()
+                        if (state["phase"] == "queued" and not isolation.MANUAL.is_set()
+                                and not server.STOP_FILE.exists() and not server.run_state()["running"]):
+                            server.spawn(["--collection", state["id"]], "collect", "收集回复", module="inquiry.jobs")
+                except (OSError, win32event.error, ValueError, db.sqlite3.Error) as exc:
+                    from .runner import log
+                    log("收集任务等待执行：" + type(exc).__name__)
         _pump = threading.Thread(target=loop, daemon=True, name="manual-reply-collection")
         _pump.start()
