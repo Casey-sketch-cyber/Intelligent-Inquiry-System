@@ -1,11 +1,12 @@
 """离线验证工作机小补丁，使用临时安装目录和本地文件锁。"""
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from inquiry import qq, runtime
+from inquiry import db, qq, runtime
 from tools import qq_launch_patch as repair
 from ui import service
 
@@ -17,13 +18,13 @@ class QQLaunchPatchTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.folder = self.root / "update"
         self.source = self.root / "inquiry"
-        for path in (self.folder, self.source, self.root / "data"):
+        for path in (self.folder, self.source, self.root / "ui", self.root / "data"):
             path.mkdir()
         self.old, self.new = b"version = 1", b"version = 2"
         hashes = tuple(hashlib.sha256(x).hexdigest() for x in (self.old, self.new))
         files = {name: hashes for name in repair.FILES}
         for name in files:
-            (self.source / name).write_bytes(self.old)
+            repair.module_path(self.root, name).write_bytes(self.old)
             (self.folder / name).write_bytes(self.new)
         override = patch.object(repair, "FILES", files)
         override.start()
@@ -38,8 +39,9 @@ class QQLaunchPatchTests(unittest.TestCase):
 
     def assert_installed(self, data):
         for name in repair.FILES:
-            self.assertEqual((self.source / name).read_bytes(), data)
-        self.assertEqual(list(self.source.glob("*.tmp")), [])
+            self.assertEqual(repair.module_path(self.root, name).read_bytes(), data)
+        self.assertEqual(list(self.root.rglob("*.tmp")), [])
+        self.assertFalse((self.source / "server.py").exists())
 
     def test_backup_preserves_original_and_rerun_is_idempotent(self):
         backup = self.apply()
@@ -101,18 +103,66 @@ class QQLaunchPatchTests(unittest.TestCase):
             guard.assert_called_once()
             self.assertIn("记事本", str(output.call_args_list))
             formats.side_effect = qq.clipboard.ClipboardConflict("剪贴板被占用")
-            self.assertIn("剪贴板被占用", repair.check_editor(self.root, call))
+            self.assertIsNone(repair.check_editor(self.root, call))
+            self.assertIn("剪贴板被占用", str(output.call_args_list))
             guard.side_effect = qq.DraftChanged("焦点未就绪")
             self.assertIn("焦点未就绪", repair.check_editor(self.root, call))
             self.assertNotIn("私有名称", str(output.call_args_list))
             paste.assert_not_called()
             send.assert_not_called()
 
+    def test_draft_snapshot_matches_only_current_paused_chat_without_displaying_private_text(self):
+        self.apply()
+        path = self.root / "data/inquiry.db"
+        conn = db.sqlite3.connect(path)
+        try:
+            conn.executescript("""
+                CREATE TABLE inquiry_job(id INTEGER, payload TEXT, status TEXT, finished_at INTEGER);
+                CREATE TABLE task(id INTEGER, part_no TEXT, qty INTEGER, batch_id INTEGER);
+                CREATE TABLE supplier(task_id INTEGER, chat_name TEXT, status TEXT, sent_at INTEGER);
+            """)
+            for i, status, chat, sent in ((1, "stopped", "甲", None), (2, "stopped", "甲", None),
+                                          (3, "stopped", "乙", None), (4, "stopped", "甲", 77),
+                                          (5, "running", "甲", None)):
+                payload = json.dumps({"request": {"template": "{part} {qtyk}", "dry_run": False}})
+                conn.execute("INSERT INTO inquiry_job VALUES(?,?,?,?)", (i, payload, status, i))
+                conn.execute("INSERT INTO task VALUES(?,?,?,?)", (i, "私密型号", i*1000, i))
+                conn.execute("INSERT INTO supplier VALUES(?,?,?,?)", (i, chat, "waiting_desktop", sent))
+            conn.commit()
+        finally:
+            conn.close()
+        before = path.read_bytes()
+        self.assertEqual(repair.paused_inquiry(self.root, "甲"), (2, "私密型号 2k"))
+        self.assertIsNone(repair.paused_inquiry(self.root, "丙"))
+        call = Mock(return_value=self.ready)
+        with (patch.object(repair.time, "sleep"), patch("builtins.print") as output,
+              patch.object(qq, "passive_main_window", return_value=object()),
+              patch.object(qq, "current_chat_name", return_value="甲") as chat, patch.object(qq, "editor_of"),
+              patch.object(qq, "_editor_empty", return_value=False), patch.object(qq, "activate", return_value=True),
+              patch.object(qq, "editor_readings", return_value={"全文": "私密型号 2k\n"}) as read,
+              patch.object(qq.clipboard, "win", None), patch.object(qq, "send_text") as send,
+              patch.object(qq, "_send_unicode_events") as type_text):
+            self.assertIn("不符", repair.check_editor(self.root, call, draft=True))
+            self.assertIn("末尾多一个换行", str(output.call_args_list))
+            self.assertIn("#2", str(output.call_args_list))
+            read.return_value = {"全文": "私密型号 2k"}
+            self.assertIsNone(repair.check_editor(self.root, call, draft=True))
+            read.side_effect = [{"全文": "前"}, {"全文": "后"}]
+            self.assertIn("不稳定", repair.check_editor(self.root, call, draft=True))
+            read.side_effect = None
+            chat.side_effect = ["甲", "乙"]
+            self.assertIn("会话", repair.check_editor(self.root, call, draft=True))
+            self.assertNotIn("甲", str(output.call_args_list))
+            self.assertNotIn("私密型号", str(output.call_args_list))
+            send.assert_not_called()
+            type_text.assert_not_called()
+        self.assertEqual(before, path.read_bytes())
+
     def test_final_replace_failure_restores_all_earlier_files(self):
         replace = repair.replace_file
 
         def deny_last(path, data):
-            if path.name == "runner.py":
+            if path.name == "server.py":
                 raise PermissionError()
             replace(path, data)
 

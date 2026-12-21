@@ -281,16 +281,99 @@ class SendContentTests(IsolatedTest):
         self.source = "测试 {Enter}{Ctrl}v+/% 1😀"
         original = self.clip.contents.copy()
         qq._send_unicode_events.side_effect = self.type_events
-        self.send()
+        with patch.object(clipboard, "win", None):
+            self.send()
         qq._send_unicode_events.assert_called_once()
         self.keys.assert_not_called()
         self.assertEqual((self.clip.sequence, self.clip.contents), (10, original))
         self.commit.assert_called_once()
         self.assertEqual(self.clicks, [self.button])
 
+    def test_text_uses_no_clipboard_even_when_plain_or_busy_and_changed(self):
+        self.worker(special=False)
+        # 即使两个控件都自称可写，也要触发编辑事件，且不能借用剪贴板。
+        value = self.editor.GetPattern.return_value = Mock(IsReadOnly=False, Value="")
+        qq._send_unicode_events.side_effect = self.type_events
+        self.commit.side_effect = self.clip.user_copy
+        with patch.object(clipboard, "win", None):
+            self.send()
+        self.assertEqual(self.clip.sequence, 11)
+        self.assertEqual(self.clip.contents, {13: "刚刚复制的新内容"})
+        self.assertEqual(self.clicks, [self.button])
+        self.commit.assert_called_once()
+        qq._send_unicode_events.assert_called_once()
+        value.SetValue.assert_not_called()
+        self.keys.assert_not_called()
+
+    def test_initial_read_can_lag_but_must_match_twice(self):
+        self.worker()
+        qq._send_unicode_events.side_effect = self.type_events
+        reads = iter(["", "ABC", self.source, self.source])
+        def read(_):
+            return next(reads, self.draft) if self.draft else ""
+
+        with patch.object(qq, "editor_text", side_effect=read) as probe:
+            self.send()
+        self.assertGreaterEqual(probe.call_count, 6)
+        qq._send_unicode_events.assert_called_once()
+        self.assertEqual(self.clicks, [self.button])
+
+    def test_delayed_nonempty_marker_only_waits_after_typing(self):
+        self.worker()
+        def lag(events):
+            n = self.type_events(events)
+            self.editor.ClassName = "is-empty"
+            return n
+
+        def refresh(_):
+            if self.draft:
+                self.editor.ClassName = "filled"
+
+        qq._send_unicode_events.side_effect = lag
+        with patch.object(qq.time, "sleep", side_effect=refresh):
+            self.send()
+        qq._send_unicode_events.assert_called_once()
+        self.assertEqual(self.clicks, [self.button])
+
+    def test_stop_while_waiting_for_editor_refresh_never_clicks(self):
+        self.worker()
+        stop = threading.Event()
+        qq._send_unicode_events.side_effect = lambda events: len(events)
+        with patch.object(qq.time, "sleep", side_effect=lambda _: stop.set()), \
+             self.assertRaises(qq.DesktopDeferred):
+            qq.send_text(self.win, self.source, "会话", company="公司", cancelled=stop.is_set,
+                         before_send=self.commit)
+        qq._send_unicode_events.assert_called_once()
+        self.commit.assert_not_called()
+        self.click.assert_not_called()
+
+    def test_incomplete_or_edited_draft_never_allows_later_match(self):
+        for readings in (["ABC"] * 21, [self.source, "ABC", self.source], ["新草稿", self.source]):
+            with self.subTest(readings=readings), patch.object(qq, "editor_text", side_effect=readings), \
+                 self.assertRaises(qq.DraftChanged):
+                qq._wait_for_typed_draft(self.win, "会话", self.source, lambda: False)
+        self.commit.assert_not_called()
+        self.click.assert_not_called()
+
+    def test_existing_draft_reports_only_difference_never_overwrites(self):
+        self.worker()
+        self.editor.ClassName = "filled"
+        for actual, kind in ((self.source + "\n", "末尾多一个换行"), (self.source * 2, "正文重复"),
+                             (self.source.replace(" ", "  "), "空白字符不同"), ("其他私密草稿", "内容不同")):
+            self.draft = actual
+            with self.subTest(kind=kind), self.assertRaisesRegex(qq.DraftChanged, "已有草稿") as ctx:
+                self.send()
+            self.assertIn(kind, str(ctx.exception))
+            self.assertNotIn(self.source, str(ctx.exception))
+            self.assertNotIn(self.draft, str(ctx.exception))
+            self.assertEqual(self.draft, actual)
+        qq._send_unicode_events.assert_not_called()
+        self.keys.assert_not_called()
+        self.commit.assert_not_called()
+
     def test_unconfirmed_input_never_retries_or_clicks(self):
         self.worker()
-        for change in ("partial", "draft", "chat", "copy", "focus", "exception"):
+        for change in ("partial", "draft", "chat", "focus", "exception"):
             with self.subTest(change=change):
                 self.editor.ClassName = "is-empty"
                 self.draft = ""
@@ -303,8 +386,6 @@ class SendContentTests(IsolatedTest):
                         self.draft += "多余文字"
                     if change == "chat":
                         self.chat.return_value = "别的会话"
-                    if change == "copy":
-                        self.clip.user_copy()
                     if change == "focus":
                         self.focus.return_value = False
                     if change == "exception":
@@ -353,20 +434,14 @@ class SendContentTests(IsolatedTest):
         self.keys.assert_not_called()
         self.commit.assert_not_called()
 
-    def test_stop_or_copy_at_last_check_before_typing(self):
+    def test_stop_at_last_check_before_typing(self):
         self.worker()
         stop = threading.Event()
-        with patch.object(clipboard, "check", side_effect=lambda _: stop.set()), \
-             self.assertRaises(qq.DesktopDeferred):
+        self.modifiers.side_effect = lambda _: stop.set() or 0
+        with self.assertRaises(qq.DesktopDeferred):
             qq.send_text(self.win, self.source, "会话", company="公司", cancelled=stop.is_set,
                          before_send=self.commit)
-        close = self.clip.CloseClipboard
-        def user_copy():
-            close()
-            self.clip.user_copy()
-
-        with patch.object(self.clip, "CloseClipboard", user_copy), self.assertRaises(qq.DraftChanged):
-            self.send()
+        self.assertTrue(stop.is_set())
         qq._send_unicode_events.assert_not_called()
         self.commit.assert_not_called()
         self.keys.assert_not_called()
@@ -428,6 +503,7 @@ class SendContentTests(IsolatedTest):
 
     def test_user_copy_during_paste_keeps_new_content_and_draft(self):
         self.worker(special=False)
+        self.source += "\n第二行"
         def copy(*args, **kwargs):
             self.paste_text(*args, **kwargs)
             self.clip.user_copy()
@@ -436,7 +512,7 @@ class SendContentTests(IsolatedTest):
         with self.assertRaises(qq.DraftChanged):
             self.send()
         self.assertEqual(self.clip.contents, {self.clip.CF_UNICODETEXT: "刚刚复制的新内容"})
-        self.assertEqual(self.draft, self.source)
+        self.assertEqual(self.draft, self.source.replace("\n", "\r\n"))
         qq._send_unicode_events.assert_not_called()
         self.click.assert_not_called()
         self.commit.assert_not_called()

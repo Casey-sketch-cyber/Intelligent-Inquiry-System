@@ -6,6 +6,7 @@ from inquiry.identity import SendUncertainError
 from inquiry.runner import Runner, Task
 from test_reliability import IsolatedTest
 from test_search_pacing import FakeClock
+from ui import server
 
 
 HINT = "按住 Win + Alt，使用语音输入文字"
@@ -28,6 +29,18 @@ class EditorGuardTests(IsolatedTest):
         self.text.DocumentRange.GetText.return_value = ""
         self.editor.GetPattern.side_effect = {qq.auto.PatternId.TextPattern: self.text,
                                                qq.auto.PatternId.ValuePattern: self.value}.get
+
+    def test_status_distinguishes_minimized_and_missing_main_window(self):
+        with (patch.object(qq, "_main_window_handles", return_value=[]) as handles,
+              patch.object(qq.win32gui, "IsIconic", side_effect=lambda h: h == 1),
+              patch.object(qq.win32gui, "ShowWindow") as show):
+            self.assertFalse(server.qq_status()["ok"])
+            handles.return_value = [1]
+            self.assertFalse(server.qq_status()["ok"])
+            self.assertIn("最小化", server.qq_status()["text"])
+            handles.return_value = [1, 2]
+            self.assertTrue(server.qq_status()["ok"])
+            show.assert_not_called()
 
     def test_empty_placeholder_and_single_paragraph(self):
         for raw in ("", "\r\n", HINT, HINT + "\n", HINT + "\r\n"):

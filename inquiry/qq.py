@@ -324,8 +324,8 @@ def _empty_reading(text):
     return text in ("", "\n", "按住 Win + Alt，使用语音输入文字", "按住 Win + Alt，使用语音输入文字\n")
 
 
-def editor_text(editor) -> str:
-    """优先读取完整文本范围，保留数量、型号中的空白。图片或附件不能被当作空白略过。"""
+def editor_readings(editor, *, diagnostic=False):
+    """优先读取完整文本范围。诊断可另取控件值对照，不能据片段放行不一致的正文。"""
     parts = []
     for control, _ in auto.WalkControl(editor, maxDepth=10):
         if control.ControlType == auto.ControlType.ImageControl:
@@ -334,18 +334,23 @@ def editor_text(editor) -> str:
             parts.append(control.Name)
     nodes = "".join(parts)
     marked_empty = "is-empty" in editor.ClassName.split()
-    readings = []
+    readings = {}
     pattern = editor.GetPattern(auto.PatternId.TextPattern)
     if pattern is not None:
-        readings.append(pattern.DocumentRange.GetText(-1))
-    if marked_empty or not readings:
+        readings["全文"] = pattern.DocumentRange.GetText(-1)
+    if diagnostic or marked_empty or not readings:
         value = editor.GetPattern(auto.PatternId.ValuePattern)
         if value is not None:
-            readings.append(value.Value)
-    readings.append(nodes)
-    if marked_empty and not all(_empty_reading(text) for text in readings):
+            readings["控件值"] = value.Value
+    readings["文字节点"] = nodes
+    if marked_empty and not all(_empty_reading(text) for text in readings.values()):
         raise DraftChanged("QQ 输入框标记为空，但仍读到内容，请核对草稿")
-    return readings[0]
+    return readings
+
+
+def editor_text(editor) -> str:
+    """仅使用首选读数核验，保留数量、型号中的空白。"""
+    return next(iter(editor_readings(editor).values()))
 
 
 def _editor_empty(editor):
@@ -357,7 +362,40 @@ def _line_endings(text):
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _verify_draft(win, expect_chat, text, *, clipboard_version=None, require_focus=False):
+def draft_difference(expected, actual):
+    """只报告差异类别与长度，不记录正文、会话名或剪贴板内容。"""
+    if not isinstance(actual, str):
+        return "无法读取"
+    expected, actual = _line_endings(expected), _line_endings(actual)
+    if actual == expected:
+        return "一致"
+    if not actual:
+        kind = "未读到正文"
+    elif actual == expected + "\n":
+        kind = "末尾多一个换行"
+    elif actual == expected * 2:
+        kind = "正文重复"
+    elif actual.startswith(expected):
+        kind = "末尾多出内容"
+    elif actual.endswith(expected):
+        kind = "开头多出内容"
+    elif expected.startswith(actual):
+        kind = "只读到开头"
+    elif actual.replace("\n", "") == expected.replace("\n", ""):
+        kind = "换行位置不同"
+    elif actual.split() == expected.split():
+        kind = "空白字符不同"
+    else:
+        kind = "内容不同"
+    return f"{kind}，应有{len(expected)}字，读到{len(actual)}字"
+
+
+def _draft_mismatch(stage, expected, actual):
+    return DraftChanged(f"【T37·{stage}】QQ 输入框与确认的正文不一致（{draft_difference(expected, actual)}）。"
+                        "未发送，已保留草稿。请在工作机运行补丁中的第 3 项核对")
+
+
+def _verify_draft(win, expect_chat, text, *, clipboard_version=None, require_focus=False, stage="提交前"):
     """提交前重新定位输入框。text 为 None 时只允许一张名片且没有任何文字。"""
     try:
         editor = editor_of(win)
@@ -368,8 +406,10 @@ def _verify_draft(win, expect_chat, text, *, clipboard_version=None, require_foc
             images = sum(c.ControlType == auto.ControlType.ImageControl for c in controls)
             if images != 1 or any(c.ControlType == auto.ControlType.TextControl and c.Name for c in controls):
                 raise DraftChanged("无法确认输入框中只有名片，请检查 QQ 草稿")
-        elif not text or _line_endings(editor_text(editor)) != _line_endings(text):
-            raise DraftChanged("QQ 输入框与确认的正文不一致，已保留草稿，请核对后继续")
+        else:
+            actual = editor_text(editor)
+            if not text or _line_endings(actual) != _line_endings(text):
+                raise _draft_mismatch(stage, text, actual)
         if current_chat_name(win) != expect_chat:
             raise DraftChanged("核对草稿期间会话已切换，请检查 QQ 后继续")
         if require_focus and (not _editor_focused(editor) or not activate(win)):
@@ -446,9 +486,13 @@ def _require_paste_target(win, expect_chat, *, wait_focus=False, cancelled=lambd
         raise DraftChanged("无法确认 QQ 输入框为空且已获得焦点，未粘贴") from exc
 
 
+def _single_line(text):
+    return bool(text) and not any(ord(ch) < 32 or 0x7f <= ord(ch) <= 0x9f or ch in "\u2028\u2029" for ch in text)
+
+
 def _unicode_events(text):
     """整段编码为字面字符，不解析 {Enter} 等宏，也不借用回车键输入换行。"""
-    if not text or any(ord(ch) < 32 or 0x7f <= ord(ch) <= 0x9f or ch in "\u2028\u2029" for ch in text):
+    if not _single_line(text):
         return None
     flags = auto.KeyboardEventFlag
     units = memoryview(text.encode("utf-16-le")).cast("H")
@@ -462,9 +506,11 @@ def _send_unicode_events(events):
     return ctypes.windll.user32.SendInput(len(events), events, ctypes.sizeof(auto.INPUT))
 
 
-def _type_without_clipboard(win, expect_chat, text, company, version, cancelled):
-    """仅在配对工作机遇到不可还原格式、尚未写入时执行。输入一次，失败留给人工核对。"""
+def _type_without_clipboard(win, expect_chat, text, company, cancelled):
+    """仅在配对工作机执行。输入一次，失败留给人工核对，不读写剪贴板或序号。"""
     from . import isolation
+    if not isolation.ENABLED or isolation.MODE != "worker":
+        raise DesktopDeferred("直接输入仅适用于配对的 QQ 工作机")
     try:
         events = _unicode_events(text)
         verify_supplier(win, company, expect_chat, cancelled=cancelled)
@@ -480,7 +526,6 @@ def _type_without_clipboard(win, expect_chat, text, company, version, cancelled)
                 (win32con.VK_SHIFT, win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_LWIN, win32con.VK_RWIN))
                 or not _editor_focused(editor) or not activate(win)):
             raise DraftChanged("请松开组合键并确认 QQ 输入框仍有焦点，未输入文字")
-        clipboard.check(version)
         _check_stop(cancelled)
         if events is not None:
             if _send_unicode_events(events) != len(events):
@@ -495,9 +540,46 @@ def _type_without_clipboard(win, expect_chat, text, company, version, cancelled)
         raise DraftChanged("无法确认 QQ 文字输入，未点击发送。请核对草稿后继续") from exc
 
 
+def _wait_for_typed_draft(win, expect_chat, text, cancelled):
+    """新输入后仅等空框或原文前缀刷新，连续两次完整一致才继续。不会补输入。"""
+    expected = _line_endings(text)
+    matched = False
+    try:
+        for attempt in range(21):
+            _check_stop(cancelled)
+            editor = editor_of(win)
+            if (editor is None or current_chat_name(win) != expect_chat or
+                    not _editor_focused(editor) or not activate(win)):
+                raise DraftChanged("直接输入后会话或焦点变化，未点击发送。请检查 QQ 草稿")
+            # QQ 刚接收按键时，旧空框标记可能和新正文短暂共存。只等标记消失，绝不再次写入。
+            if "is-empty" in editor.ClassName.split():
+                if matched:
+                    raise DraftChanged("直接输入后 QQ 草稿被清空，未点击发送")
+                if attempt == 20:
+                    raise DraftChanged("【T37·直接输入后】QQ 输入框仍标记为空，未发送。请检查工作机输入法和草稿")
+                time.sleep(.1)
+                continue
+            actual = _line_endings(editor_text(editor))
+            if actual == expected:
+                if matched:
+                    return
+                matched = True
+            elif matched or not expected.startswith(actual):
+                raise _draft_mismatch("直接输入后", expected, actual)
+            if attempt < 20:
+                time.sleep(.1)
+        if matched:
+            raise DraftChanged("【T37·直接输入后】QQ 正文尚未稳定，未发送，请核对草稿")
+        raise _draft_mismatch("直接输入后", expected, actual)
+    except DesktopDeferred:
+        raise
+    except Exception as exc:
+        raise DraftChanged("直接输入后无法核对 QQ 草稿，未点击发送") from exc
+
+
 def _paste_and_send(win, expect_chat: str, data, what: str, company: str, *,
                     cancelled=lambda: False, before_send=lambda: None):
-    """可还原时临时粘贴。格式不支持且尚未写入时才可改用一次直接输入。"""
+    """工作机单行文字直接输入。确实使用粘贴的路径全程保留剪贴板版本检查。"""
     from . import isolation
     isolation.check_sending()
     ensure_foreground(win)
@@ -512,32 +594,36 @@ def _paste_and_send(win, expect_chat: str, data, what: str, company: str, *,
         clipboard.check(version)
         auto.SendKeys("{Ctrl}v", waitTime=0.2)
 
-    typed = False
-    try:
-        version = clipboard.paste(data, paste_keys)
-    except clipboard.UnsupportedFormat as exc:
-        if not (isolation.ENABLED and isolation.MODE == "worker" and isinstance(data, str)):
-            raise DraftChanged(str(exc)) from exc
-        version = exc.sequence
-        _type_without_clipboard(win, expect_chat, data, company, version, cancelled)
-        typed = True
-    except clipboard.ClipboardConflict as exc:
-        raise DraftChanged(str(exc)) from exc
-    end = time.time() + 5
-    while True:
-        _check_stop(cancelled)
+    worker_text = isolation.ENABLED and isolation.MODE == "worker" and isinstance(data, str)
+    typed = worker_text and _single_line(data)
+    version = None
+    if not typed:
         try:
-            editor = editor_of(win)
-            if editor is not None and "is-empty" not in editor.ClassName:
-                break
-        except Exception as exc:
-            raise DraftChanged("输入后无法核对 QQ 草稿，未点击发送，请检查后继续") from exc
-        if time.time() > end:
-            raise DraftChanged(f"输入{what}后输入框仍为空，未发送，请检查 QQ 草稿")
-        time.sleep(0.3)
-    pause(1.0, 2.5, cancelled)
+            version = clipboard.paste(data, paste_keys)
+        except clipboard.UnsupportedFormat as exc:
+            if not worker_text:
+                raise DraftChanged(str(exc)) from exc
+            # 枚举格式阶段即中止，尚未修改剪贴板。多行只可交给可写控件。
+            typed = True
+        except clipboard.ClipboardConflict as exc:
+            raise DraftChanged(str(exc)) from exc
     if typed:
-        _verify_draft(win, expect_chat, data, clipboard_version=version, require_focus=True)
+        _type_without_clipboard(win, expect_chat, data, company, cancelled)
+        _wait_for_typed_draft(win, expect_chat, data, cancelled)
+    else:
+        end = time.time() + 5
+        while True:
+            _check_stop(cancelled)
+            try:
+                editor = editor_of(win)
+                if editor is not None and "is-empty" not in editor.ClassName:
+                    break
+            except Exception as exc:
+                raise DraftChanged("输入后无法核对 QQ 草稿，未点击发送，请检查后继续") from exc
+            if time.time() > end:
+                raise DraftChanged(f"输入{what}后输入框仍为空，未发送，请检查 QQ 草稿")
+            time.sleep(0.3)
+        pause(1.0, 2.5, cancelled)
     _click_send(win, expect_chat, what, company, expected_text=data if isinstance(data, str) else None,
                 clipboard_version=version, require_focus=typed, cancelled=cancelled, before_send=before_send)
 
@@ -649,13 +735,16 @@ def send_text(win, text: str, expect_chat: str, *, company: str,
     editor = editor_of(win)
     if editor is None:
         raise EditorUnavailable("QQ 输入框暂不可读")
-    # 标准 UIA Value/Invoke 无需全局键盘、剪贴板或鼠标。
-    try:
-        value = editor.GetPattern(auto.PatternId.ValuePattern)
-        btn = find(win, "send-msg", auto.ControlType.ButtonControl)
-        invoke = btn.GetPattern(auto.PatternId.InvokePattern) if btn else None
-    except Exception:
-        value, invoke = None, None
+    # QQ 网页编辑器可能提供 ValuePattern 但设置后未触发编辑事件。单行在专用工作机走实际输入。
+    direct = isolation.ENABLED and isolation.MODE == "worker" and _single_line(text)
+    value, invoke = None, None
+    if not direct:
+        try:
+            value = editor.GetPattern(auto.PatternId.ValuePattern)
+            btn = find(win, "send-msg", auto.ControlType.ButtonControl)
+            invoke = btn.GetPattern(auto.PatternId.InvokePattern) if btn else None
+        except Exception:
+            value, invoke = None, None
     if value is not None and invoke is not None and not value.IsReadOnly:
         verify_supplier(win, company, expect_chat, cancelled=cancelled)
         _check_stop(cancelled)
@@ -673,7 +762,7 @@ def send_text(win, text: str, expect_chat: str, *, company: str,
     wait_layout_stable(win, cancelled=cancelled)
     editor = _ready_editor(win, expect_chat)
     if "is-empty" not in editor.ClassName:
-        _verify_draft(win, expect_chat, text)
+        _verify_draft(win, expect_chat, text, stage="已有草稿")
         _click_send(win, expect_chat, "文字", company, expected_text=text,
                     cancelled=cancelled, before_send=before_send)
         return

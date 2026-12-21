@@ -96,7 +96,8 @@ def exercise(context):
         time.sleep(.2)
         with (patch.object(isolation, "ENABLED", True), patch.object(isolation, "MODE", "worker"),
               patch.object(isolation, "ALLOW_SEND", True), patch.object(qq.win32api, "GetAsyncKeyState", return_value=0),
-              patch.object(qq.clipboard, "paste", side_effect=qq.clipboard.UnsupportedFormat(7)),
+              patch.object(qq.clipboard, "paste", side_effect=no_desktop),
+              patch.object(qq.clipboard, "check", side_effect=no_desktop),
               patch.object(qq, "_send_unicode_events", side_effect=simulate_unicode) as direct):
             qq._paste_and_send(win, "测试会话", literal, "文字", "测试公司", before_send=committed)
             direct.assert_called_once()
@@ -104,7 +105,7 @@ def exercise(context):
             assert committed.call_count == 2
             assert page.evaluate("submitted") == [message.split("\n"), [literal]]
             assert qq._editor_empty(qq.editor_of(win))
-            print("特殊剪贴板格式、单次模拟输入、正文读回及提交核验通过")
+            print("禁用剪贴板、单次模拟输入、正文读回及提交核验通过")
         box.evaluate("e => {e.innerHTML='<p>用户草稿</p>'; e.focus()}")
         time.sleep(.2)
         try:
