@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 from . import browser as browser_mod
 from . import db, icnet, incidents, llm, qq, report, search_pacing, workbench, dispatch
 from .history import HistoryReadError, covers_previous, normalized
-from .identity import SendUncertainError, SupplierIdentityError, name_matches
+from .identity import SendUncertainError, SupplierIdentityError
 from .settings import DATA_DIR, ROOT, SETTINGS
 
 LOG_DIR = DATA_DIR / "logs"
@@ -538,12 +538,12 @@ class Runner:
                 if confirm_qq_dialog(cancelled=self.stop_requested,opened=lambda:bool((current:=qq.current_chat_name(self.win))) and current!=before):
                     log("  已确认专用浏览器的腾讯 QQ 唤起许可")
             known = origin in self.ok_origins
-            if not known:
-                log(f"  如果浏览器弹出“打开QQ”的确认框（来自 {origin}）：请先勾选“始终允许”，再点“打开”")
             t0 = time.time()
             timeout = 8 if direct else (20 if known else 90)
+            if not known:
+                log(f"  正在等待 QQ 会话（最长 {timeout} 秒）。如浏览器弹出“打开QQ”（来自 {origin}），请确认来源后点“打开”")
             name = qq.wait_chat_change(self.win, before, timeout=timeout, cancelled=self.stop_requested,
-                                       launch_error=check_refusal)
+                                       launch_error=check_refusal, same_company=None if direct else company)
         except (qq.DesktopDeferred, icnet.SearchCancelled, icnet.NotLoggedIn, icnet.TemporarySessionRefused,
                 icnet.QQLaunchUnavailable):
             raise
@@ -555,7 +555,7 @@ class Runner:
             raise icnet.QQLaunchFailed(str(exc)) from exc
         else:
             # 几秒内自动打开说明浏览器已"始终允许"这个来源；要等人点确认框的不算
-            if name is not None and not known and time.time() - t0 < 10:
+            if name is not None and name != before and not known and time.time() - t0 < 10:
                 self.ok_origins.add(origin)
                 icnet.save_ok_origins(self.ok_origins)
         finally:
@@ -564,20 +564,33 @@ class Runner:
             if name is None:
                 icnet.close_quietly(jump)
         if name is None:
-            cur = qq.current_chat_name(self.win)
             if direct:
-                if cur != before:
+                if qq.current_chat_name(self.win) != before:
                     raise SupplierIdentityError("直开时 QQ 会话发生变化，未能核对身份，请人工检查")
                 raise icnet.QQLaunchFailed("保存的 QQ 链接未打开新会话，将重新定位供应商")
-            if cur and name_matches(company, cur, qq.profile_company(self.win)):
-                return cur  # 本来就停在这个会话上
-            raise icnet.QQLaunchFailed("QQ 没有打开新的会话（对方可能不支持临时会话，或 QQ 弹出了其他窗口）")
+            raise icnet.QQLaunchFailed("未确认 QQ 会话已稳定打开，请检查工作机弹窗或供应商临时会话权限")
         return name
 
     def inquire(self, t: Task, row: dict) -> bool | None:
         """给一家供应商发询价（文字 + 名片）。成功返回 True。"""
         from . import isolation, selfcheck
 
+        # 继续任务时网站可能重排同一公司的联系人，必须沿用原记录绑定的号码。
+        with db.connect() as c:
+            previous = c.execute("SELECT id, status, qq_uin FROM supplier WHERE task_id=? AND company=?",
+                                 (t.id, row["company"])).fetchone()
+        if previous:
+            if previous["status"] not in {"waiting_desktop", "waiting_search"}:
+                return False
+            contacts = row.get("qqs") or []
+            selected = next((q for q in contacts if q.get("uin") and str(q["uin"]) == previous["qq_uin"]), None)
+            if selected is None:
+                self.pause_reason = "原供应商 QQ 已不在搜索结果中，未改发其他联系人。请核对后继续。"
+                self._stop = True
+                db.update_supplier(previous["id"], status="waiting_search", error=self.pause_reason)
+                log("询价暂停：" + self.pause_reason)
+                return False
+            row = {**row, "qqs": [selected]}
         uin = row.get("qqs", [{}])[0].get("uin") if row.get("qqs") else None
         if uin:
             with db.connect() as c:
@@ -586,12 +599,9 @@ class Runner:
             if duplicate:
                 log(f"  跳过 {row['company']}：同型号的这个 QQ 已联系或发送结果待核实")
                 return False
-        sid = db.add_supplier(t.id, row)
+        sid = previous["id"] if previous else db.add_supplier(t.id, row)
         if sid is None:
-            old = next((dict(s) for s in db.suppliers(t.id) if s["company"] == row["company"]), {})
-            if old.get("status") not in {"waiting_desktop", "waiting_search"}:
-                return False
-            sid = old["id"]
+            return False
         try:
             ready = self.wait_rate_limit(prefetch=True)
         except icnet.NotLoggedIn as e:

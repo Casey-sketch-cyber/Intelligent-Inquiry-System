@@ -204,7 +204,7 @@ class WorkerStopTests(IsolatedTest):
         from inquiry.identity import SendUncertainError
         clock = FakeClock(0)
         button = Mock()
-        invoke = button.GetInvokePattern.return_value.Invoke
+        invoke = button.GetPattern.return_value.Invoke
         stopped = threading.Event()
         invoke.side_effect = stopped.set
         with patch.object(qq, "time", clock), patch.object(qq, "current_chat_name", return_value="会话"), \

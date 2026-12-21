@@ -155,7 +155,8 @@ def current_chat_name(win) -> str | None:
     return btn.Name.strip() if btn else None
 
 
-def wait_chat_change(win, before: str | None, timeout: float = 20, cancelled=lambda: False, launch_error=lambda:None) -> str | None:
+def wait_chat_change(win, before: str | None, timeout: float = 20, cancelled=lambda: False,
+                     launch_error=lambda: None, *, same_company=None) -> str | None:
     """等当前会话切到一个新会话，并等名字稳定下来再返回；超时返回 None。
 
     新会话刚打开时标题先显示对方 QQ 号，过一会儿才变成昵称，所以要等名字连续 1.5 秒不变、
@@ -169,13 +170,22 @@ def wait_chat_change(win, before: str | None, timeout: float = 20, cancelled=lam
         error = launch_error()
         if error: raise RuntimeError(error)
         name = current_chat_name(win)
-        if name and name != before:
+        if name and (name != before or same_company):
             if name != last:
                 last, since = name, time.time()
             elif time.time() - since >= (6 if name.isdigit() else 1.5):
-                return name
+                if name != before:
+                    return name
+                # 继续暂停的任务时可能已停在原会话。只凭昵称不能提前认定跳转成功。
+                if activate(win):
+                    profile = profile_company(win)
+                    if (profile and profile.strip() and not identity_error(same_company, name, profile)
+                            and current_chat_name(win) == name and activate(win)):
+                        return name
+        else:
+            last, since = None, 0.0
         time.sleep(0.3)
-    return last if last and last != before else None
+    return None
 
 
 def profile_company(win) -> str | None:
@@ -304,6 +314,15 @@ def wait_layout_stable(win, timeout: float = 6, *, cancelled=lambda: False) -> N
         time.sleep(0.25)
 
 
+def _empty_reading(text):
+    # QQ 的语音提示可作为伪元素出现在 Chromium 无障碍树，空段落还可附带一个换行。
+    # 仅限带空框标记的编辑器，不能对实际正文做 strip 或删掉任意前后缀。
+    if not isinstance(text, str):
+        return False
+    text = _line_endings(text)
+    return text in ("", "\n", "按住 Win + Alt，使用语音输入文字", "按住 Win + Alt，使用语音输入文字\n")
+
+
 def editor_text(editor) -> str:
     """优先读取完整文本范围，保留数量、型号中的空白。图片或附件不能被当作空白略过。"""
     parts = []
@@ -312,13 +331,25 @@ def editor_text(editor) -> str:
             raise DraftChanged("文字草稿中含图片，已保留，请核对后继续")
         if control.ControlType == auto.ControlType.TextControl and control.Name:
             parts.append(control.Name)
+    nodes = "".join(parts)
+    marked_empty = "is-empty" in editor.ClassName.split()
+    readings = []
     pattern = editor.GetPattern(auto.PatternId.TextPattern)
     if pattern is not None:
-        return pattern.DocumentRange.GetText(-1)
-    value = editor.GetPattern(auto.PatternId.ValuePattern)
-    if value is not None:
-        return value.Value
-    return "".join(parts)
+        readings.append(pattern.DocumentRange.GetText(-1))
+    if marked_empty or not readings:
+        value = editor.GetPattern(auto.PatternId.ValuePattern)
+        if value is not None:
+            readings.append(value.Value)
+    readings.append(nodes)
+    if marked_empty and not all(_empty_reading(text) for text in readings):
+        raise DraftChanged("QQ 输入框标记为空，但仍读到内容，请核对草稿")
+    return readings[0]
+
+
+def _editor_empty(editor):
+    return (editor is not None and "is-empty" in editor.ClassName.split()
+            and _empty_reading(editor_text(editor)) and "is-empty" in editor.ClassName.split())
 
 
 def _line_endings(text):
@@ -385,13 +416,28 @@ def _focus_editor(win, editor, cancelled=lambda: False):
     pause(0.4, 1.0, cancelled)
 
 
-def _require_paste_target(win, expect_chat):
+def _require_paste_target(win, expect_chat, *, wait_focus=False, cancelled=lambda: False):
+    """刚点击后允许 UIA 稍晚报告焦点，借用剪贴板后不等待、不抢回焦点。"""
     try:
-        editor = editor_of(win)
-        if (editor is None or "is-empty" not in editor.ClassName or editor_text(editor) != ""
-                or current_chat_name(win) != expect_chat or not _editor_focused(editor) or not activate(win)):
-            raise DraftChanged("QQ 会话、草稿或焦点已变化，未粘贴，请检查后继续")
-    except DraftChanged:
+        for attempt in range(5 if wait_focus else 1):
+            _check_stop(cancelled)
+            if not activate(win):
+                raise DraftChanged("QQ 已离开前台，未粘贴。请关闭遮挡窗口后继续")
+            editor = editor_of(win)
+            if editor is None:
+                raise DraftChanged("未找到 QQ 输入框，未粘贴。请打开会话后继续")
+            if not _editor_empty(editor):
+                raise DraftChanged("QQ 输入框未确认清空，未粘贴。请核对草稿后继续")
+            if current_chat_name(win) != expect_chat:
+                raise DraftChanged("QQ 会话已切换，未粘贴。请核对收件人后继续")
+            if _editor_focused(editor):
+                if not activate(win):
+                    raise DraftChanged("QQ 已离开前台，未粘贴。请关闭遮挡窗口后继续")
+                return
+            if wait_focus and attempt < 4:
+                time.sleep(.15)
+        raise DraftChanged("QQ 输入框未获得焦点，未粘贴。请点击输入框并检查弹窗后继续")
+    except DesktopDeferred:
         raise
     except Exception as exc:
         raise DraftChanged("无法确认 QQ 输入框为空且已获得焦点，未粘贴") from exc
@@ -405,11 +451,11 @@ def _paste_and_send(win, expect_chat: str, data, what: str, company: str, *,
     ensure_foreground(win)
     verify_supplier(win, company, expect_chat, cancelled=cancelled)
     _check_stop(cancelled)
-    _require_paste_target(win, expect_chat)
+    _require_paste_target(win, expect_chat, wait_focus=True, cancelled=cancelled)
 
     def paste_keys(version):
         # 读取原剪贴板可能等待其他程序。按键前重新核对当前焦点和版本。
-        _require_paste_target(win, expect_chat)
+        _require_paste_target(win, expect_chat, cancelled=cancelled)
         _check_stop(cancelled)
         clipboard.check(version)
         auto.SendKeys("{Ctrl}v", waitTime=0.2)
@@ -459,32 +505,49 @@ def _click_send(win, expect_chat: str, what: str, company: str, *,
     btn = find(win, "send-msg", auto.ControlType.ButtonControl)
     if btn is None:
         incidents.record("uia_control_missing", "qq_controls", severity="warning", extra={"control": "send_button"})
-        raise RuntimeError("找不到发送按钮")
+        raise DraftChanged("找不到 QQ 发送按钮，未发送，请核对草稿后继续")
 
     def verify():
         _commit_draft(win, company, expect_chat, expected_text, clipboard_version, cancelled, before_send)
 
     try:
         if not human_click(win, btn, before_click=verify, cancelled=cancelled):
-            invoke = btn.GetInvokePattern()
+            # find 返回通用 Control，不提供 ButtonControl.GetInvokePattern。
+            try:
+                btn = find(win, "send-msg", auto.ControlType.ButtonControl)
+                invoke = btn.GetPattern(auto.PatternId.InvokePattern) if btn else None
+            except Exception as exc:
+                raise DraftChanged("无法读取 QQ 发送按钮，未发送，请核对草稿后继续") from exc
+            if invoke is None:
+                raise DraftChanged("QQ 发送按钮被遮挡且不支持控件调用，未发送，请检查弹窗后继续")
             verify()
-            invoke.Invoke()
+            if invoke.Invoke() is False:
+                raise SendUncertainError("QQ 未确认按钮调用，请核对发送结果")
     except (SupplierIdentityError, DesktopDeferred):
         raise
     except Exception as e:
         raise SendUncertainError("点击发送时发生异常，结果待核实，不能自动重发") from e
-    editor = None
-    end = time.time() + 3
-    while time.time() < end:
-        time.sleep(0.4)
-        editor = editor_of(win)
-        if current_chat_name(win) != expect_chat:
-            raise SendUncertainError("点击后会话发生变化，无法确认发送结果，请人工核对；不要自动重发")
-        if editor is not None and "is-empty" in editor.ClassName:
-            return
-    if editor is None:
-        raise SendUncertainError("点击发送后无法读取输入框，发送结果待核实；不要自动重发")
-    raise SendUncertainError(f"已点击发送但未确认结果，请核实 QQ 中的{what}；不自动重发")
+    _confirm_submit(win, expect_chat, what)
+
+
+def _confirm_submit(win, expect_chat, what):
+    """提交后只读核验。控件重绘、空标记与正文不同步均不能触发第二次发送。"""
+    for _ in range(10):
+        time.sleep(.25)
+        try:
+            if current_chat_name(win) != expect_chat:
+                raise SendUncertainError("提交后会话发生变化，请人工核对发送结果，不自动重发")
+            empty = _editor_empty(editor_of(win))
+            if current_chat_name(win) != expect_chat:
+                raise SendUncertainError("读取输入框期间会话发生变化，请人工核对发送结果，不自动重发")
+            if empty:
+                return
+        except SendUncertainError:
+            raise
+        except Exception:
+            # 重绘期间旧控件可能失效，下轮重新查找。
+            continue
+    raise SendUncertainError(f"已提交但未确认输入框清空，请核实 QQ 中的{what}，不自动重发")
 
 
 def _prepare_background(win, expect_chat, text, cancelled):
@@ -495,10 +558,11 @@ def _prepare_background(win, expect_chat, text, cancelled):
             raise DraftChanged("QQ 输入框或会话已变化，暂不发送")
         if "is-empty" in editor.ClassName:
             value = editor.GetPattern(auto.PatternId.ValuePattern)
-            if value is None or value.IsReadOnly or value.Value != "" or editor_text(editor) != "":
+            if value is None or value.IsReadOnly or not _empty_reading(value.Value) or not _editor_empty(editor):
                 raise DraftChanged("QQ 输入框已有内容或无法写入，已保留草稿，请核对后继续")
             _check_stop(cancelled)
-            value.SetValue(text)
+            if value.SetValue(text) is False:
+                raise DraftChanged("QQ 未确认写入，请检查草稿后手动继续")
         btn = find(win, "send-msg", auto.ControlType.ButtonControl)
         invoke = btn.GetPattern(auto.PatternId.InvokePattern) if btn else None
         if invoke is None:
@@ -532,17 +596,11 @@ def send_text(win, text: str, expect_chat: str, *, company: str,
         invoke = _prepare_background(win, expect_chat, text, cancelled)
         _commit_draft(win, company, expect_chat, text, None, cancelled, before_send)
         try:
-            invoke.Invoke()
-            for _ in range(10):
-                time.sleep(0.2)
-                if current_chat_name(win) != expect_chat:
-                    break
-                ed = editor_of(win)
-                if ed is not None and "is-empty" in ed.ClassName:
-                    return
+            if invoke.Invoke() is False:
+                raise SendUncertainError("QQ 未确认按钮调用，请核对发送结果")
         except Exception as e:
             raise SendUncertainError("后台发送结果待核实，不能自动重发") from e
-        raise SendUncertainError("后台已请求发送，但未确认输入框清空，请核实 QQ")
+        return _confirm_submit(win, expect_chat, "文字")
     require_assisted_foreground(win)
     editor = _ready_editor(win, expect_chat)
     pause(0.8, 2.0, cancelled)
@@ -580,7 +638,10 @@ def send_image(win, path: str, expect_chat: str, *, company: str,
         raise DraftChanged("输入框已有内容，未发送名片，请核对后继续")
     pause(1.0, 2.5, cancelled)
     wait_layout_stable(win, cancelled=cancelled)
-    _focus_editor(win, editor_of(win) or editor, cancelled)
+    editor = _ready_editor(win, expect_chat)
+    if not _editor_empty(editor):
+        raise DraftChanged("输入框已有内容，未发送名片，请核对后继续")
+    _focus_editor(win, editor, cancelled)
     _paste_and_send(win, expect_chat, _image_dib(path), "图片", company,
                     cancelled=cancelled, before_send=before_send)
 
