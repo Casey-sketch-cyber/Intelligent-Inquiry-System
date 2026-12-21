@@ -202,10 +202,13 @@ class OutboxTests(IsolatedTest):
         self.assertEqual(db.supplier(sid)["status"], "send_uncertain")
 
     def test_global_rate_limit_survives_worker_restart(self):
-        dispatch.record_attempt(1, "inquiry")
-        delay = dispatch.rate_delay({"min_interval": 0})
-        self.assertGreater(delay, 0.9)  # 配置成 0 也保留 1 秒下限
-        self.assertLessEqual(delay, 1.0)
+        # 单独控制限速时钟，避免把 SQLite 落盘耗时计入断言。
+        with patch.object(dispatch, "time") as clock:
+            clock.time.return_value = time.time()
+            dispatch.record_attempt(1, "inquiry")
+            self.assertEqual(dispatch.rate_delay({"min_interval": 0}), 1.0)
+            clock.time.return_value += .25
+            self.assertEqual(dispatch.rate_delay({"min_interval": 0}), .75)
         with db.connect() as c:
             c.executemany("INSERT INTO send_attempt(created_at,kind) VALUES(?,'reply')", [(time.time() - 120,)] * 60)
         self.assertGreater(dispatch.rate_delay({"max_per_hour": 600}), 3400)

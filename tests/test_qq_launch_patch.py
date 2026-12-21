@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from inquiry import runtime
+from inquiry import qq, runtime
 from tools import qq_launch_patch as repair
 from ui import service
 
@@ -73,15 +73,46 @@ class QQLaunchPatchTests(unittest.TestCase):
             self.apply()
         self.assert_installed(self.old)
 
-    def test_second_replace_failure_restores_first_file(self):
+    def test_intermediate_version_is_accepted_and_current_files_are_untouched(self):
+        middle = b"version = 1.5"
+        runner = self.source / "runner.py"
+        runner.write_bytes(middle)
+        other = self.source / "icnet.py"
+        other.write_bytes(self.new)
+        original, new = repair.FILES["runner.py"]
+        repair.FILES["runner.py"] = (original, hashlib.sha256(middle).hexdigest(), new)
+        backup = self.apply()
+        self.assertEqual((backup / runner.name).read_bytes(), middle)
+        self.assertFalse((backup / other.name).exists())
+        self.assert_installed(self.new)
+
+    def test_readonly_check_requires_installed_patch_and_never_pastes_or_logs_contact(self):
+        call = Mock(return_value=self.ready)
+        with self.assertRaisesRegex(RuntimeError, "先运行"):
+            repair.check_editor(self.root, call)
+        self.apply()
+        with (patch.object(repair.time, "sleep"), patch("builtins.print") as output,
+              patch.object(qq, "passive_main_window", return_value=object()),
+              patch.object(qq, "current_chat_name", return_value="私有名称"),
+              patch.object(qq, "_require_paste_target") as guard, patch.object(qq.clipboard, "paste") as paste,
+              patch.object(qq, "send_text") as send):
+            self.assertIsNone(repair.check_editor(self.root, call))
+            guard.assert_called_once()
+            guard.side_effect = qq.DraftChanged("焦点未就绪")
+            self.assertIn("焦点未就绪", repair.check_editor(self.root, call))
+            self.assertNotIn("私有名称", str(output.call_args_list))
+            paste.assert_not_called()
+            send.assert_not_called()
+
+    def test_final_replace_failure_restores_all_earlier_files(self):
         replace = repair.replace_file
 
-        def deny_second(path, data):
+        def deny_last(path, data):
             if path.name == "runner.py":
                 raise PermissionError()
             replace(path, data)
 
-        with patch.object(repair, "replace_file", side_effect=deny_second), \
+        with patch.object(repair, "replace_file", side_effect=deny_last), \
                 self.assertRaisesRegex(RuntimeError, "原程序已保留"):
             self.apply()
         self.assert_installed(self.old)

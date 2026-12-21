@@ -231,12 +231,14 @@ class SendContentTests(IsolatedTest):
         self.assertEqual(keys, "{Ctrl}v")
         self.assertFalse(self.clip.opened)
         self.draft = self.clip.contents[self.clip.CF_UNICODETEXT].replace("\n", "\r\n")
+        self.pasted = self.draft
         self.editor.ClassName = "filled"
 
     def click_button(self, win, button, before_click, **kwargs):
         before_click()
         self.clicks.append(button)
         self.editor.ClassName = "is-empty"
+        self.draft = ""
         return True
 
     def test_paste_restores_text_and_html_before_commit(self):
@@ -249,7 +251,8 @@ class SendContentTests(IsolatedTest):
         self.keys.assert_called_once()
         self.commit.assert_called_once()
         self.assertEqual(self.clicks, [self.button])
-        self.assertEqual(self.draft, self.source.replace("\n", "\r\n"))
+        self.assertEqual(self.pasted, self.source.replace("\n", "\r\n"))
+        self.assertEqual(self.draft, "")
         self.assertEqual(self.clip.contents, original)
 
     def test_focus_lost_while_preparing_paste(self):
@@ -365,7 +368,7 @@ class SendContentTests(IsolatedTest):
         with self.assertRaises(qq.DraftChanged):
             self.send()
         self.commit.assert_called_once()
-        self.button.GetInvokePattern.return_value.Invoke.assert_not_called()
+        self.button.GetPattern.return_value.Invoke.assert_not_called()
         self.assertEqual(self.draft, "用户改动了内容")
 
     def test_chat_changed_while_recording_attempt_blocks_click(self):

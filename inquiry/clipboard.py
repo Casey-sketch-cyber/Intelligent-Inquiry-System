@@ -52,13 +52,35 @@ def _snapshot():
     return saved
 
 
-def _replace(items):
-    win.EmptyClipboard()
-    for fmt, data in items:
-        if fmt == win.CF_UNICODETEXT:
-            win.SetClipboardText(data, fmt)
-        else:
-            win.SetClipboardData(fmt, data)
+def _put(fmt, data):
+    if fmt == win.CF_UNICODETEXT:
+        win.SetClipboardText(data, fmt)
+    else:
+        win.SetClipboardData(fmt, data)
+
+
+def _restore(saved):
+    """仅在仍持有剪贴板锁时重试还原。某个格式写入失败也要抢救其他格式。"""
+    def attempt(operation, *args):
+        for n in range(3):
+            try:
+                operation(*args)
+                return True
+            except (win.error, OSError):
+                if n < 2:
+                    time.sleep(.02)
+            except (TypeError, ValueError):
+                break
+        return False
+
+    if not attempt(win.EmptyClipboard):
+        raise ClipboardConflict("无法还原工作机剪贴板，可能仍有临时内容，请检查后继续")
+    complete = True
+    for fmt, data in saved:
+        if not attempt(_put, fmt, data):
+            complete = False
+    if not complete:
+        raise ClipboardConflict("工作机剪贴板未能完整还原，已暂停发送，请检查剪贴板和 QQ 草稿")
 
 
 def _sequence():
@@ -82,13 +104,14 @@ def paste(data, send_keys):
         with _opened():
             _sequence()
             saved = _snapshot()
+            win.EmptyClipboard()
             try:
-                _replace([(fmt, data)])
+                _put(fmt, data)
                 if fmt == win.CF_UNICODETEXT and win.GetClipboardData(fmt) != data:
                     raise ClipboardConflict("剪贴板中的正文不完整，未粘贴")
                 version = _sequence()
-            except Exception:
-                _replace(saved)
+            except BaseException:
+                _restore(saved)
                 raise
         try:
             check(version)
@@ -96,7 +119,7 @@ def paste(data, send_keys):
         finally:
             with _opened():
                 check(version)
-                _replace(saved)
+                _restore(saved)
                 restored = _sequence()
         return restored
     except ClipboardConflict:
