@@ -544,7 +544,8 @@ class Runner:
             timeout = 8 if direct else (20 if known else 90)
             name = qq.wait_chat_change(self.win, before, timeout=timeout, cancelled=self.stop_requested,
                                        launch_error=check_refusal)
-        except (qq.DesktopDeferred, icnet.SearchCancelled, icnet.NotLoggedIn, icnet.TemporarySessionRefused):
+        except (qq.DesktopDeferred, icnet.SearchCancelled, icnet.NotLoggedIn, icnet.TemporarySessionRefused,
+                icnet.QQLaunchUnavailable):
             raise
         except Exception as exc:
             if direct:
@@ -638,16 +639,19 @@ class Runner:
         except icnet.NotLoggedIn as e:
             db.update_supplier(sid, status="waiting_search", error=str(e))
             raise
-        except (qq.DesktopDeferred, selfcheck.SelfcheckDeferred) as e:
+        except (qq.DesktopDeferred, selfcheck.SelfcheckDeferred, icnet.QQLaunchUnavailable) as e:
             if self.stop_requested():
                 db.update_supplier(sid, status="waiting_search", chat_name=name, error="已停止，未发送")
                 return False
             prior = db.supplier(sid)
             db.update_supplier(sid, status="waiting_desktop", chat_name=name or prior.get("chat_name"), error=str(e)[:300])
-            if isinstance(e, qq.DraftChanged):
-                # 编辑冲突必须由用户核对后继续，不在 30 秒后自行重试。
+            if isinstance(e, (qq.DraftChanged, icnet.QQLaunchUnavailable)):
+                # 编辑冲突和浏览器监听故障需人工处理，不能自动重试或继续轮询其他供应商。
                 self.pause_reason = str(e)
                 self._stop = True
+                if isinstance(e, icnet.QQLaunchUnavailable):
+                    incidents.record("qq_launch_failed", "qq_launch", severity="error", task_id=t.id,
+                                     supplier_id=sid, error=e)
                 log("询价暂停：" + self.pause_reason)
                 return False
             if prior.get("error") != str(e)[:300]:

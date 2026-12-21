@@ -39,6 +39,10 @@ class QQLaunchFailed(RuntimeError):
     pass
 
 
+class QQLaunchUnavailable(QQLaunchFailed):
+    """浏览器无法监听跳转，换供应商也无法继续。"""
+
+
 class TemporarySessionRefused(RuntimeError):
     pass
 
@@ -361,10 +365,17 @@ def launch_qq(page: Page, row: dict, timeout: float = 20, before_launch=lambda: 
     _wait(random.uniform(0.4, 1.0), cancelled)
     context = page.context
     opened = []
-    on_page = opened.append
-    context.on("page", on_page)
-    deadline = time.monotonic() + timeout
+
+    # Playwright 在回调上缓存包装器，不能直接传入内置方法 list.append。
+    def on_page(new_page: Page):
+        opened.append(new_page)
+
     try:
+        context.on("page", on_page)
+    except Exception as exc:
+        raise QQLaunchUnavailable("无法监听浏览器的 QQ 跳转，尚未点击。请检查工作机程序版本后手动继续。") from exc
+    try:
+        deadline = time.monotonic() + timeout
         before_launch()
         icon.click()
         btn = page.locator("#qq_div button.jixuqq").locator("visible=true").first
