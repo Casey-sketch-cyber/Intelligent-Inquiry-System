@@ -95,9 +95,13 @@ class QQLaunchPatchTests(unittest.TestCase):
               patch.object(qq, "passive_main_window", return_value=object()),
               patch.object(qq, "current_chat_name", return_value="私有名称"),
               patch.object(qq, "_require_paste_target") as guard, patch.object(qq.clipboard, "paste") as paste,
+              patch.object(qq.clipboard, "formats_supported", return_value=False) as formats,
               patch.object(qq, "send_text") as send):
             self.assertIsNone(repair.check_editor(self.root, call))
             guard.assert_called_once()
+            self.assertIn("记事本", str(output.call_args_list))
+            formats.side_effect = qq.clipboard.ClipboardConflict("剪贴板被占用")
+            self.assertIn("剪贴板被占用", repair.check_editor(self.root, call))
             guard.side_effect = qq.DraftChanged("焦点未就绪")
             self.assertIn("焦点未就绪", repair.check_editor(self.root, call))
             self.assertNotIn("私有名称", str(output.call_args_list))
