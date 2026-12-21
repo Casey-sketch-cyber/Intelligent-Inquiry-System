@@ -1,8 +1,9 @@
 """只使用假会话、假剪贴板，不读写本机剪贴板或发送真实按键。"""
+import threading
 import uuid
 from unittest.mock import Mock, patch
 
-from inquiry import clipboard, db, dispatch, jobs, qq, workbench
+from inquiry import clipboard, db, dispatch, isolation, jobs, qq, workbench
 from inquiry.runner import Runner
 from test_reliability import IsolatedTest
 
@@ -131,9 +132,18 @@ class ClipboardTests(IsolatedTest):
         self.keys.assert_not_called()
 
     def test_unknown_handle_format_never_cleared(self):
-        self.clip.contents[0xC003] = b"private"
-        with self.assertRaises(clipboard.ClipboardConflict):
-            clipboard.paste("询价", self.keys)
+        for name in ("EmptyClipboard", "GetClipboardData", "GetClipboardDataHandle", "GetGlobalMemory"):
+            self.enterContext(patch.object(self.clip, name, side_effect=AssertionError(name)))
+        self.assertTrue(clipboard.formats_supported())
+        for fmt in (14, 128, 0x200, 0xC310):
+            with self.subTest(fmt=fmt):
+                self.clip.contents = {**self.original, fmt: b"private"}
+                self.assertFalse(clipboard.formats_supported())
+                with self.assertRaises(clipboard.UnsupportedFormat) as raised:
+                    clipboard.paste("询价", self.keys)
+                self.assertEqual(raised.exception.sequence, 10)
+                self.assertNotIn("private", str(raised.exception))
+                self.assertFalse(self.clip.opened)
         self.assertEqual(self.clip.sequence, 10)
         self.keys.assert_not_called()
 
@@ -210,6 +220,7 @@ class SendContentTests(IsolatedTest):
         self.clicks = []
         self.clip = self.enterContext(patch.object(clipboard, "win", MemoryClipboard()))
         self.keys = self.enterContext(patch.object(qq.auto, "SendKeys", side_effect=self.paste_text))
+        self.modifiers = self.enterContext(patch.object(qq.win32api, "GetAsyncKeyState", return_value=0))
         self.enterContext(patch.object(qq, "_focus_editor"))
         self.focus = self.enterContext(patch.object(qq, "_editor_focused", return_value=True))
         self.enterContext(patch.object(qq, "activate", return_value=True))
@@ -241,6 +252,155 @@ class SendContentTests(IsolatedTest):
         self.draft = ""
         return True
 
+    def worker(self, *, special=True):
+        self.editor.ClassName = "is-empty"
+        self.draft = ""
+        if special:
+            self.clip.contents[0xC310] = b"private"
+        for name, value in (("ENABLED", True), ("MODE", "worker"), ("ALLOW_SEND", True),
+                            ("MANUAL", threading.Event()), ("DRAINING", threading.Event())):
+            self.enterContext(patch.object(isolation, name, value))
+
+    def type_events(self, events):
+        self.assertFalse(self.clip.opened)
+        self.assertEqual(len(events) % 2, 0)
+        units = bytearray()
+        for i, event in enumerate(events):
+            key = event.union.ki
+            self.assertEqual((event.type, key.wVk, key.dwFlags), (1, 0, 4 if i % 2 == 0 else 6))
+            if i % 2:
+                self.assertEqual(key.wScan, events[i - 1].union.ki.wScan)
+            else:
+                units.extend(key.wScan.to_bytes(2, "little"))
+        self.draft = units.decode("utf-16-le")
+        self.editor.ClassName = "filled"
+        return len(events)
+
+    def test_worker_types_literals_once_without_clipboard(self):
+        self.worker()
+        self.source = "测试 {Enter}{Ctrl}v+/% 1😀"
+        original = self.clip.contents.copy()
+        qq._send_unicode_events.side_effect = self.type_events
+        self.send()
+        qq._send_unicode_events.assert_called_once()
+        self.keys.assert_not_called()
+        self.assertEqual((self.clip.sequence, self.clip.contents), (10, original))
+        self.commit.assert_called_once()
+        self.assertEqual(self.clicks, [self.button])
+
+    def test_unconfirmed_input_never_retries_or_clicks(self):
+        self.worker()
+        for change in ("partial", "draft", "chat", "copy", "focus", "exception"):
+            with self.subTest(change=change):
+                self.editor.ClassName = "is-empty"
+                self.draft = ""
+                self.focus.return_value = True
+                self.chat.return_value = "会话"
+                self.clip.contents[0xC310] = b"private"
+                def change_after_input(events):
+                    n = self.type_events(events)
+                    if change == "draft":
+                        self.draft += "多余文字"
+                    if change == "chat":
+                        self.chat.return_value = "别的会话"
+                    if change == "copy":
+                        self.clip.user_copy()
+                    if change == "focus":
+                        self.focus.return_value = False
+                    if change == "exception":
+                        raise OSError()
+                    return n - 1 if change == "partial" else n
+
+                qq._send_unicode_events.reset_mock()
+                qq._send_unicode_events.side_effect = change_after_input
+                with self.assertRaises(qq.DraftChanged):
+                    self.send()
+                qq._send_unicode_events.assert_called_once()
+                self.assertTrue(self.draft)
+                self.keys.assert_not_called()
+                self.commit.assert_not_called()
+                self.click.assert_not_called()
+
+    def test_focus_lost_during_commit_prevents_click(self):
+        self.worker()
+        qq._send_unicode_events.side_effect = self.type_events
+        self.commit.side_effect = lambda: setattr(self.focus, "return_value", False)
+        with self.assertRaisesRegex(qq.DraftChanged, "焦点"):
+            self.send()
+        self.commit.assert_called_once()
+        qq._send_unicode_events.assert_called_once()
+        self.assertEqual(self.clicks, [])
+        self.assertEqual(self.draft, self.source)
+
+    def test_worker_checks_before_direct_input(self):
+        self.worker()
+        for change in ("shift", "manual", "draining", "readonly", "other_mode", "lost_focus"):
+            with self.subTest(change=change):
+                self.modifiers.return_value = 0x8000 if change == "shift" else 0
+                if change == "lost_focus":
+                    self.focus.side_effect = [True, True, False]
+                with patch.object(isolation, "MODE", "vm" if change == "other_mode" else "worker"), \
+                     patch.object(isolation, "ALLOW_SEND", change != "readonly"):
+                    if change == "manual":
+                        isolation.MANUAL.set()
+                    if change == "draining":
+                        isolation.DRAINING.set()
+                    with self.assertRaises(qq.DesktopDeferred):
+                        self.send()
+                    isolation.MANUAL.clear()
+                    isolation.DRAINING.clear()
+                qq._send_unicode_events.assert_not_called()
+        self.keys.assert_not_called()
+        self.commit.assert_not_called()
+
+    def test_stop_or_copy_at_last_check_before_typing(self):
+        self.worker()
+        stop = threading.Event()
+        with patch.object(clipboard, "check", side_effect=lambda _: stop.set()), \
+             self.assertRaises(qq.DesktopDeferred):
+            qq.send_text(self.win, self.source, "会话", company="公司", cancelled=stop.is_set,
+                         before_send=self.commit)
+        close = self.clip.CloseClipboard
+        def user_copy():
+            close()
+            self.clip.user_copy()
+
+        with patch.object(self.clip, "CloseClipboard", user_copy), self.assertRaises(qq.DraftChanged):
+            self.send()
+        qq._send_unicode_events.assert_not_called()
+        self.commit.assert_not_called()
+        self.keys.assert_not_called()
+
+    def test_worker_never_types_newlines_shortcuts_or_business_cards(self):
+        self.worker()
+        for data in ("一\r\n二", "一\t二", "一\u2028二", b"card"):
+            with self.subTest(data=data), self.assertRaisesRegex(qq.DraftChanged, "记事本"):
+                qq._paste_and_send(self.win, "会话", data, "图片" if isinstance(data, bytes) else "文字",
+                                   "公司", before_send=self.commit)
+        qq._send_unicode_events.assert_not_called()
+        self.commit.assert_not_called()
+        self.keys.assert_not_called()
+        self.assertEqual(self.clip.sequence, 10)
+
+    def test_worker_writes_multiline_once_with_writable_control(self):
+        self.worker()
+        self.source = "一\n二"
+        value = Mock(IsReadOnly=False, Value="")
+        self.editor.GetPattern.return_value = value
+        self.button.GetPattern.return_value = None
+        def fill(text):
+            self.draft = text
+            self.editor.ClassName = "filled"
+            return True
+
+        value.SetValue.side_effect = fill
+        self.send()
+        value.SetValue.assert_called_once_with(self.source)
+        qq._send_unicode_events.assert_not_called()
+        self.keys.assert_not_called()
+        self.commit.assert_called_once()
+        self.assertEqual(self.clip.sequence, 10)
+
     def test_paste_restores_text_and_html_before_commit(self):
         self.editor.ClassName = "is-empty"
         self.draft = ""
@@ -267,8 +427,7 @@ class SendContentTests(IsolatedTest):
         self.assertEqual(self.clip.contents, original)
 
     def test_user_copy_during_paste_keeps_new_content_and_draft(self):
-        self.editor.ClassName = "is-empty"
-        self.draft = ""
+        self.worker(special=False)
         def copy(*args, **kwargs):
             self.paste_text(*args, **kwargs)
             self.clip.user_copy()
@@ -278,6 +437,7 @@ class SendContentTests(IsolatedTest):
             self.send()
         self.assertEqual(self.clip.contents, {self.clip.CF_UNICODETEXT: "刚刚复制的新内容"})
         self.assertEqual(self.draft, self.source)
+        qq._send_unicode_events.assert_not_called()
         self.click.assert_not_called()
         self.commit.assert_not_called()
 

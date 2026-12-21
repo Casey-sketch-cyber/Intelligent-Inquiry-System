@@ -40,7 +40,8 @@ class IsolatedTest(unittest.TestCase):
             p = patch(target, value)
             p.start()
             self.addCleanup(p.stop)
-        for target in ("inquiry.qq.auto.SendKeys", "inquiry.qq.auto.Click", "inquiry.qq.auto.MoveTo", "inquiry.llm._client"):
+        for target in ("inquiry.qq.auto.SendKeys", "inquiry.qq._send_unicode_events",
+                       "inquiry.qq.auto.Click", "inquiry.qq.auto.MoveTo", "inquiry.llm._client"):
             p = patch(target, side_effect=AssertionError("离线测试禁止真实操作：" + target))
             p.start()
             self.addCleanup(p.stop)

@@ -3,6 +3,7 @@
 QQNT 的网页内容默认不对外暴露控件树；第一次有 UIA 客户端访问时会自动打开，所以先 warm_up() 再读。
 控件靠网页里的 class 名定位（UIA 的 ClassName 就是 HTML class）。
 """
+import ctypes
 import random
 import time
 
@@ -356,7 +357,7 @@ def _line_endings(text):
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _verify_draft(win, expect_chat, text, *, clipboard_version=None):
+def _verify_draft(win, expect_chat, text, *, clipboard_version=None, require_focus=False):
     """提交前重新定位输入框。text 为 None 时只允许一张名片且没有任何文字。"""
     try:
         editor = editor_of(win)
@@ -371,6 +372,8 @@ def _verify_draft(win, expect_chat, text, *, clipboard_version=None):
             raise DraftChanged("QQ 输入框与确认的正文不一致，已保留草稿，请核对后继续")
         if current_chat_name(win) != expect_chat:
             raise DraftChanged("核对草稿期间会话已切换，请检查 QQ 后继续")
+        if require_focus and (not _editor_focused(editor) or not activate(win)):
+            raise DraftChanged("文字输入后焦点已变化，未点击发送，请检查 QQ 草稿")
         if clipboard_version is not None:
             clipboard.check(clipboard_version)
     except clipboard.ClipboardConflict as exc:
@@ -433,7 +436,7 @@ def _require_paste_target(win, expect_chat, *, wait_focus=False, cancelled=lambd
             if _editor_focused(editor):
                 if not activate(win):
                     raise DraftChanged("QQ 已离开前台，未粘贴。请关闭遮挡窗口后继续")
-                return
+                return editor
             if wait_focus and attempt < 4:
                 time.sleep(.15)
         raise DraftChanged("QQ 输入框未获得焦点，未粘贴。请点击输入框并检查弹窗后继续")
@@ -443,9 +446,58 @@ def _require_paste_target(win, expect_chat, *, wait_focus=False, cancelled=lambd
         raise DraftChanged("无法确认 QQ 输入框为空且已获得焦点，未粘贴") from exc
 
 
+def _unicode_events(text):
+    """整段编码为字面字符，不解析 {Enter} 等宏，也不借用回车键输入换行。"""
+    if not text or any(ord(ch) < 32 or 0x7f <= ord(ch) <= 0x9f or ch in "\u2028\u2029" for ch in text):
+        return None
+    flags = auto.KeyboardEventFlag
+    units = memoryview(text.encode("utf-16-le")).cast("H")
+    events = [auto.KeyboardInput(0, unit, flags.KeyUnicode | up)
+              for unit in units for up in (flags.KeyDown, flags.KeyUp)]
+    return (auto.INPUT * len(events))(*events)
+
+
+def _send_unicode_events(events):
+    # 依赖的 SendInput 包装器会逐个调用并只返回最后一个结果。一次提交才能核对总数。
+    return ctypes.windll.user32.SendInput(len(events), events, ctypes.sizeof(auto.INPUT))
+
+
+def _type_without_clipboard(win, expect_chat, text, company, version, cancelled):
+    """仅在配对工作机遇到不可还原格式、尚未写入时执行。输入一次，失败留给人工核对。"""
+    from . import isolation
+    try:
+        events = _unicode_events(text)
+        verify_supplier(win, company, expect_chat, cancelled=cancelled)
+        editor = _require_paste_target(win, expect_chat, cancelled=cancelled)
+        # 多行文字只能交给可写控件整段设置，禁止模拟 Enter 或修改原文。
+        value = editor.GetPattern(auto.PatternId.ValuePattern) if events is None else None
+        if events is None and (value is None or value.IsReadOnly or not _empty_reading(value.Value)):
+            raise DraftChanged("此正文需粘贴，" + clipboard.UnsupportedFormat.hint)
+        isolation.check_sending()
+        if isolation.MANUAL.is_set() or isolation.DRAINING.is_set():
+            raise DesktopDeferred("工作机已暂停，未输入文字")
+        if (any(win32api.GetAsyncKeyState(key) & 0x8000 for key in
+                (win32con.VK_SHIFT, win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_LWIN, win32con.VK_RWIN))
+                or not _editor_focused(editor) or not activate(win)):
+            raise DraftChanged("请松开组合键并确认 QQ 输入框仍有焦点，未输入文字")
+        clipboard.check(version)
+        _check_stop(cancelled)
+        if events is not None:
+            if _send_unicode_events(events) != len(events):
+                raise DraftChanged("文字输入不完整，未点击发送。请核对 QQ 草稿后继续")
+        elif value.SetValue(text) is False:
+            raise DraftChanged("QQ 未确认写入，未点击发送。请核对草稿后继续")
+    except (DesktopDeferred, SupplierIdentityError):
+        raise
+    except clipboard.ClipboardConflict as exc:
+        raise DraftChanged(str(exc)) from exc
+    except Exception as exc:
+        raise DraftChanged("无法确认 QQ 文字输入，未点击发送。请核对草稿后继续") from exc
+
+
 def _paste_and_send(win, expect_chat: str, data, what: str, company: str, *,
                     cancelled=lambda: False, before_send=lambda: None):
-    """仅在 Ctrl+V 期间替换剪贴板，核对草稿后再提交。"""
+    """可还原时临时粘贴。格式不支持且尚未写入时才可改用一次直接输入。"""
     from . import isolation
     isolation.check_sending()
     ensure_foreground(win)
@@ -460,39 +512,52 @@ def _paste_and_send(win, expect_chat: str, data, what: str, company: str, *,
         clipboard.check(version)
         auto.SendKeys("{Ctrl}v", waitTime=0.2)
 
+    typed = False
     try:
         version = clipboard.paste(data, paste_keys)
+    except clipboard.UnsupportedFormat as exc:
+        if not (isolation.ENABLED and isolation.MODE == "worker" and isinstance(data, str)):
+            raise DraftChanged(str(exc)) from exc
+        version = exc.sequence
+        _type_without_clipboard(win, expect_chat, data, company, version, cancelled)
+        typed = True
     except clipboard.ClipboardConflict as exc:
         raise DraftChanged(str(exc)) from exc
     end = time.time() + 5
     while True:
         _check_stop(cancelled)
-        editor = editor_of(win)
-        if editor is not None and "is-empty" not in editor.ClassName:
-            break
+        try:
+            editor = editor_of(win)
+            if editor is not None and "is-empty" not in editor.ClassName:
+                break
+        except Exception as exc:
+            raise DraftChanged("输入后无法核对 QQ 草稿，未点击发送，请检查后继续") from exc
         if time.time() > end:
-            raise DraftChanged(f"粘贴{what}后输入框仍为空，请检查 QQ 草稿")
+            raise DraftChanged(f"输入{what}后输入框仍为空，未发送，请检查 QQ 草稿")
         time.sleep(0.3)
     pause(1.0, 2.5, cancelled)
+    if typed:
+        _verify_draft(win, expect_chat, data, clipboard_version=version, require_focus=True)
     _click_send(win, expect_chat, what, company, expected_text=data if isinstance(data, str) else None,
-                clipboard_version=version, cancelled=cancelled, before_send=before_send)
+                clipboard_version=version, require_focus=typed, cancelled=cancelled, before_send=before_send)
 
 
-def _commit_draft(win, company, expect_chat, text, clipboard_version, cancelled, before_send):
+def _commit_draft(win, company, expect_chat, text, clipboard_version, cancelled, before_send, *, require_focus=False):
     """前台点击和后台调用都在最后一次身份核对、在途登记后复读正文。"""
     from . import isolation
     verify_supplier(win, company, expect_chat, cancelled=cancelled)
     isolation.check_sending()
-    _verify_draft(win, expect_chat, text, clipboard_version=clipboard_version)
+    _verify_draft(win, expect_chat, text, clipboard_version=clipboard_version, require_focus=require_focus)
     _check_stop(cancelled)
     before_send()
     # 在途记录落盘可能等待写锁，提交前再次检查这段时间内的编辑。
-    _verify_draft(win, expect_chat, text, clipboard_version=clipboard_version)
+    _verify_draft(win, expect_chat, text, clipboard_version=clipboard_version, require_focus=require_focus)
     _check_stop(cancelled)
 
 
 def _click_send(win, expect_chat: str, what: str, company: str, *,
-                expected_text=None, clipboard_version=None, cancelled=lambda: False, before_send=lambda: None):
+                expected_text=None, clipboard_version=None, require_focus=False,
+                cancelled=lambda: False, before_send=lambda: None):
     """只点一次并确认结果；不确定时不重发。"""
     from . import isolation
     isolation.check_sending()
@@ -508,7 +573,8 @@ def _click_send(win, expect_chat: str, what: str, company: str, *,
         raise DraftChanged("找不到 QQ 发送按钮，未发送，请核对草稿后继续")
 
     def verify():
-        _commit_draft(win, company, expect_chat, expected_text, clipboard_version, cancelled, before_send)
+        _commit_draft(win, company, expect_chat, expected_text, clipboard_version, cancelled, before_send,
+                      require_focus=require_focus)
 
     try:
         if not human_click(win, btn, before_click=verify, cancelled=cancelled):
