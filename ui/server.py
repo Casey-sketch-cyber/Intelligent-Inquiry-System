@@ -30,12 +30,11 @@ from inquiry.runtime import configure_runtime  # noqa: E402
 configure_runtime()
 
 import win32gui  # noqa: E402
-import win32process  # noqa: E402
 import pywintypes  # noqa: E402
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory  # noqa: E402
 
 from inquiry import browser, db, icnet, incidents, report, workbench, analysis, observer  # noqa: E402
-from inquiry.qq import exe_of  # noqa: E402
+from inquiry import qq  # noqa: E402
 from inquiry.runner import render_message  # noqa: E402
 from inquiry.settings import DATA_DIR  # noqa: E402
 from ui import service  # noqa: E402
@@ -323,21 +322,16 @@ def protect_local_actions():
 
 
 def qq_status() -> dict:
-    """只用窗口枚举判断 QQ 主窗口在不在（不碰 QQ 界面，避免和正在运行的询价程序抢）。"""
-    found = []
-
-    def cb(hwnd, _):
-        if win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1" and win32gui.GetWindowText(hwnd) == "QQ" \
-                and win32gui.IsWindowVisible(hwnd):
-            l, t, r, b = win32gui.GetWindowPlacement(hwnd)[4] if win32gui.IsIconic(hwnd) else win32gui.GetWindowRect(hwnd)
-            if r - l >= 400 and b - t >= 300:
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if exe_of(pid).lower().endswith("\\qq.exe"):
-                    found.append(hwnd)
-        return True
-
-    win32gui.EnumWindows(cb, None)
-    return {"ok": bool(found), "text": "已打开" if found else "未找到主窗口"}
+    """与只读自检使用同一组候选，不访问控件树或恢复窗口。"""
+    try:
+        handles = qq._main_window_handles()
+        if any(not win32gui.IsIconic(hwnd) for hwnd in handles):
+            return {"ok": True, "text": "主窗口已展开"}
+        if handles:
+            return {"ok": False, "text": "已最小化，请在工作机展开主窗口"}
+    except pywintypes.error:
+        return {"ok": False, "text": "窗口状态变化，等待重新检查"}
+    return {"ok": False, "text": "未找到主窗口"}
 
 
 def browser_status() -> dict:
