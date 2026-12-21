@@ -2,7 +2,64 @@
 import unittest
 from unittest.mock import Mock, call, patch
 
+from playwright.sync_api import BrowserContext
+
 from inquiry import icnet
+
+
+class QQIconTests(unittest.TestCase):
+    def setUp(self):
+        # 使用交付依赖真实的事件注册和移除逻辑，只替换浏览器进程。
+        context = BrowserContext.__new__(BrowserContext)
+        self.events = context._impl_obj = Mock()
+        self.page = Mock(context=context)
+        self.row = {"index": 0, "company": "测试公司", "qqs": [{"uin": "12345"}]}
+        self.page.evaluate.return_value = self.row["company"]
+        li = self.page.locator.return_value.nth.return_value
+        self.icon = li.locator.return_value.locator.return_value.first
+        self.button = self.page.locator.return_value.locator.return_value.first
+        self.button.is_visible.return_value = False
+        wait = patch.object(icnet, "_wait")
+        wait.start()
+        self.addCleanup(wait.stop)
+
+    def assert_cleaned_up(self):
+        self.assertEqual(self.events.on.call_args_list, self.events.remove_listener.call_args_list)
+        self.assertEqual(self.events.on.call_args.args[0], "page")
+
+    def test_real_handler_receives_page_and_is_removed(self):
+        for dialog in (True, False):
+            with self.subTest(dialog=dialog):
+                jump = object()
+                self.icon.click.side_effect = None
+                self.button.is_visible.return_value = dialog
+                click = self.button.click if dialog else self.icon.click
+                click.side_effect = lambda: self.events.on.call_args.args[1](jump)
+                guard = Mock()
+                self.assertIs(icnet.launch_qq(self.page, self.row, before_launch=guard), jump)
+                self.assertEqual(guard.call_count, 1 + int(dialog))
+                self.assert_cleaned_up()
+        self.assertEqual(self.icon.click.call_count, 2)
+        self.button.click.assert_called_once()
+
+    def test_listener_cleanup_on_cancel_timeout_and_click_failure(self):
+        with self.assertRaises(icnet.SearchCancelled):
+            icnet.launch_qq(self.page, self.row, cancelled=lambda: True)
+        self.assert_cleaned_up()
+        with self.assertRaises(icnet.QQLaunchFailed):
+            icnet.launch_qq(self.page, self.row, timeout=0)
+        self.assert_cleaned_up()
+        self.icon.click.side_effect = RuntimeError("页面关闭")
+        with self.assertRaisesRegex(RuntimeError, "页面关闭"):
+            icnet.launch_qq(self.page, self.row)
+        self.assert_cleaned_up()
+
+    def test_listener_unavailable_fails_before_click(self):
+        with patch.object(self.events, "on", side_effect=AttributeError("无法注册")):
+            with self.assertRaises(icnet.QQLaunchUnavailable):
+                icnet.launch_qq(self.page, self.row)
+        self.icon.click.assert_not_called()
+        self.button.click.assert_not_called()
 
 
 class SavedQQLinkTests(unittest.TestCase):

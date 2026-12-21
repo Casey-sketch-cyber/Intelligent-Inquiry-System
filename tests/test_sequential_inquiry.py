@@ -142,6 +142,40 @@ class SequentialInquiryTests(IsolatedTest):
         with db.connect() as conn:
             return [r[0] for r in conn.execute("SELECT status FROM task WHERE batch_id=? ORDER BY id", (job_id,))]
 
+    def test_browser_listener_failure_stops_batch_until_manual_resume(self):
+        jid = self.submit(2, max_suppliers=1)
+        with patch.object(icnet, "launch_qq", side_effect=icnet.QQLaunchUnavailable("无法监听跳转")) as launch:
+            jobs.execute(jid)
+        launch.assert_called_once()
+        self.send_text.assert_not_called()
+        self.assertEqual(jobs.get(jid)["status"], "stopped")
+        self.assertIn("无法监听跳转", jobs.get(jid)["error"])
+        self.assertEqual(self.task_states(jid), ["stopped", "stopped"])
+        with db.connect() as conn:
+            supplier, = conn.execute("SELECT company,status,sent_at FROM supplier").fetchall()
+        self.assertEqual(supplier["status"], "waiting_desktop")
+        self.assertIsNone(supplier["sent_at"])
+        jobs.resume(jid)
+        jobs.execute(jid)
+        self.assertEqual(jobs.get(jid)["status"], "done")
+        self.assertEqual(self.send_text.call_count, 2)
+        self.assertEqual(self.send_text.call_args_list[0].kwargs["company"], supplier["company"])
+
+    def test_refused_session_only_skips_one_supplier(self):
+        jid = self.submit(1, max_suppliers=1)
+        launch = icnet.launch_qq
+
+        def refuse_first(*args, **kwargs):
+            if launch.call_count == 1:
+                raise icnet.TemporarySessionRefused("拒绝临时会话")
+            return self.open_chat(*args, **kwargs)
+
+        launch.side_effect = refuse_first
+        jobs.execute(jid)
+        self.assertEqual(launch.call_count, 2)
+        self.send_text.assert_called_once()
+        self.assertEqual(jobs.get(jid)["status"], "done")
+
     def test_three_models_send_in_order_and_search_once_each(self):
         jid = self.submit(3)
         jobs.execute(jid)
