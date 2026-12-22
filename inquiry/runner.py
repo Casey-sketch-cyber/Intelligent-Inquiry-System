@@ -187,8 +187,10 @@ class Runner:
             STOP_FILE.unlink(missing_ok=True)  # 队列任务保留启动期间收到的暂停请求。
         signal.signal(signal.SIGINT, self._on_sigint)
         self.async_analysis = True
-        from . import analysis
-        analysis.start()
+        # 双机工作机由常驻服务处理建议。询价子进程随批次退出，不能让它占用后台任务。
+        if isolation.MODE != "worker":
+            from . import analysis
+            analysis.start()
         dispatch.recover_interrupted()
         if self.collect:  # 只需要 QQ，不用浏览器
             if not self.wait_for_qq():
@@ -881,10 +883,14 @@ class Runner:
         reply_at = qq.parse_qq_time(incoming[-1].get("time", "")) or time.time()
         if self.async_analysis:
             with db.connect() as c:
-                c.execute("UPDATE quote SET valid=0 WHERE supplier_id=?", (sid,))
-            db.update_supplier(sid, status="parse_pending", last_reply_at=reply_at, last_checked_at=time.time(),
-                               read_error=None if snapshot.complete else "已保存可见回复；后台不能翻页，完整历史待前台补收")
-            workbench.enqueue_analysis(sid)
+                c.execute("BEGIN IMMEDIATE")
+                # 同文再次收集时，已有的分析可能在读取 QQ 期间完成，不能把成功结果改回待解析。
+                if c.execute("UPDATE supplier SET status='parse_pending',last_reply_at=?,last_checked_at=?,read_error=? "
+                             "WHERE id=? AND parsed_reply_hash IS NOT ?",
+                             (reply_at, time.time(), None if snapshot.complete else "已保存可见回复；后台不能翻页，完整历史待前台补收",
+                              sid, digest)).rowcount:
+                    c.execute("UPDATE quote SET valid=0 WHERE supplier_id=?", (sid,))
+                    workbench._enqueue_analysis(c, sid, retry_failed=True)
             return snapshot.complete
         try:
             q = llm.parse_reply(t.part_no, t.qty, inquiry_text, replies)

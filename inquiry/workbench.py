@@ -54,6 +54,11 @@ def reply_digest(sid):
     return _digest(db.messages(sid, "in"))
 
 
+def _incoming(conn, sid):
+    return [row["content"] for row in conn.execute(
+        "SELECT content FROM message WHERE supplier_id=? AND direction='in' ORDER BY id", (sid,))]
+
+
 def _digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -121,15 +126,33 @@ def cancel_reply(oid):
 
 
 def enqueue_analysis(sid, refresh=False):
-    digest = reply_digest(sid)
-    if not db.messages(sid, "in"):
-        return
     with db.connect() as c:
-        c.execute(
-            "INSERT INTO analysis_job(supplier_id,digest,status,next_at) VALUES(?,?,'queued',0) "
-            "ON CONFLICT(supplier_id) DO UPDATE SET digest=excluded.digest,status='queued',attempts=0,next_at=0,error=NULL "
-            "WHERE analysis_job.digest!=excluded.digest OR ?",
-            (sid, digest, refresh))
+        c.execute("BEGIN IMMEDIATE")
+        return _enqueue_analysis(c, sid, refresh=refresh)
+
+
+def _enqueue_analysis(conn, sid, *, refresh=False, retry_failed=False):
+    """从同一份已保存的消息计算摘要。相同回复不能抢占正在执行的请求。"""
+    replies = _incoming(conn, sid)
+    if not replies:
+        return False
+    return bool(conn.execute(
+        "INSERT INTO analysis_job(supplier_id,digest,status,next_at) VALUES(?,?,'queued',0) "
+        "ON CONFLICT(supplier_id) DO UPDATE SET digest=excluded.digest,status='queued',attempts=0,"
+        "next_at=0,error=NULL,suggestions=NULL WHERE analysis_job.digest!=excluded.digest "
+        "OR (? AND analysis_job.status='failed') "
+        "OR (? AND analysis_job.status='queued' AND analysis_job.error IS NOT NULL)",
+        (sid, _digest(replies), retry_failed or refresh, refresh)).rowcount)
+
+
+def _local_choices(replies):
+    """只提供不承诺成交的追问，不能从备用话术生成报价或触发发送。"""
+    recent = " ".join(replies[-3:])
+    if any(word in recent for word in ("没货", "无货", "缺货", "不做这款")):
+        return ["好的，了解了，谢谢。", "后续有货的话麻烦告知一下，谢谢。"]
+    if any(word in recent for word in ("未税", "不含税", "裸价")):
+        return ["请问含税单价是多少？", "麻烦确认一下批次和交期，谢谢。", "请问现货数量够吗？"]
+    return ["收到，谢谢。", "麻烦确认一下含税单价和交期，谢谢。", "请问现货有多少，批次是哪年的？"]
 
 
 def suggestions_for(sid):
@@ -139,13 +162,35 @@ def suggestions_for(sid):
 
 
 def _suggestions_for(conn, sid):
+    from . import llm
     row = conn.execute("SELECT * FROM analysis_job WHERE supplier_id=?", (sid,)).fetchone()
-    if not row:
+    replies = _incoming(conn, sid)
+    if not replies:
         return {"status": "none", "items": []}
-    replies = conn.execute("SELECT content FROM message WHERE supplier_id=? AND direction='in' ORDER BY id", (sid,))
-    digest = _digest([reply["content"] for reply in replies])
-    items = json.loads(row["suggestions"] or "[]") if row["digest"] == digest else []
-    return {"status": row["status"], "items": items, "error": row["error"], "digest": _digest([digest, items])}
+    digest = _digest(replies)
+    if not row or row["digest"] != digest:
+        return {"status": "queued", "items": [], "needs_analysis": True}
+    status = row["status"]
+    items, error, source = [], None, "deepseek"
+    if status == "done":
+        try:
+            choices = json.loads(row["suggestions"] or "[]")
+            if isinstance(choices, list):
+                items = [s.strip() for s in choices if isinstance(s, str) and 0 < len(s.strip()) <= 500][:3]
+        except (ValueError, TypeError):
+            pass
+        if not items:
+            error = "DeepSeek 已完成解析，未返回可用的回复建议。"
+    elif status == "failed" or (status == "queued" and row["error"]):
+        # 旧版错误字段可能含服务返回的任意文本，永远不直接发给工作台。
+        error = llm.ERRORS.get(row["error"], llm.ERRORS["other"])
+        if status == "queued":
+            status = "retrying"
+    if not items and status in ("done", "failed"):
+        items, source = _local_choices(replies), "local"
+    return {"status": status, "items": items, "error": error, "source": source,
+            "retry_in": max(0, int(row["next_at"] - time.time())) if status == "retrying" else 0,
+            "digest": _digest([digest, items])}
 
 
 def reject_suggestions(sid, digest):
@@ -183,7 +228,7 @@ def assign_message(mid, sid):
         c.execute("UPDATE inbox SET assigned_to=? WHERE id=?", (sid, mid))
         c.execute("UPDATE supplier SET status='parse_pending',last_reply_at=? WHERE id=?", (time.time(), sid))
         c.execute("UPDATE quote SET valid=0 WHERE supplier_id=?", (sid,))
-    enqueue_analysis(sid)
+        _enqueue_analysis(c, sid)
 
 
 def model_groups(include_dry=False, query=""):

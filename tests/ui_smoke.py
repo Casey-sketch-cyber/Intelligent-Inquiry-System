@@ -102,6 +102,92 @@ def verify_selfcheck_status(browser, base, output):
         page.close()
 
 
+def verify_auto_suggestions(browser, base):
+    """模拟工作机后台的状态变化，页面只可轮询数据，严禁请求生成或发送。"""
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    page.clock.install()
+    errors, writes = [], []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    sug = {"status": "queued", "items": []}
+    supplier = {"id": 51, "company": "模拟电子", "chat_name": "模拟会话", "sent_at": 100, "qq_uin": "test",
+                "part_no": "TEST123", "qty": 10000, "site": {}, "replies": ["8未税"],
+                "status": "parse_pending", "status_cn": "回复已保存·待解析", "suggestions": sug}
+    detail = {"task": {"id": 1, "part_no": "TEST123", "qty": 10000, "target": 1}, "suppliers": [supplier]}
+    conversation = {"supplier": supplier, "messages": [{"direction": "in", "content": "8未税"}],
+                    "unassigned": [], "outbox": [], "suggestions": sug}
+
+    def respond(route):
+        path = route.request.url.split("/api/")[-1].split("?")[0]
+        if route.request.method != "GET":
+            writes.append(path)
+            return route.fulfill(status=400, json={})
+        if path == "overview":
+            return route.fulfill(json={"run": {"running": False},
+                                       "env": {key: {"ok": True} for key in ("qq", "browser", "deepseek")}})
+        if path == "models/detail":
+            return route.fulfill(json=detail)
+        if path == "suppliers/51/conversation":
+            return route.fulfill(json=conversation)
+        return route.fulfill(status=404, json={})
+
+    page.route("**/api/**", respond)
+    try:
+        page.goto(base + "#/models/TEST123")
+        page.locator("[data-conversation]").click()
+        panel = page.locator("#replySuggestions")
+        draft = page.locator("#replyText")
+        expect(panel).to_contain_text("正在排队")
+        expect(page.locator("#refreshSuggestions")).to_have_count(0)
+        expect(page.locator("#conversationOverlay button").filter(has_text="生成")).to_have_count(0)
+        draft.fill("我还在编辑")
+        sug.update(status="processing")
+        page.clock.fast_forward(4100)
+        expect(panel).to_contain_text("正在分析")
+        sug.update(status="retrying", error="模拟超时", retry_in=30)
+        page.clock.fast_forward(4100)
+        expect(panel).to_contain_text("模拟超时")
+        expect(panel).to_contain_text("30 秒后自动重试")
+        sug.update(status="failed", error="旧版本原始错误")
+        page.clock.fast_forward(4100)
+        expect(panel).to_contain_text("可手动填写回复")
+        expect(panel).not_to_contain_text("旧版本原始错误")
+        for status in ("failed", "done"):
+            sug.update(status=status, source="local", error=f"模拟降级 {status}", items=["请确认交期。"])
+            page.clock.fast_forward(4100)
+            expect(page.locator("#suggestionTitle")).to_have_text("本地参考话术")
+            expect(panel).to_contain_text(f"模拟降级 {status}")
+            expect(panel).to_contain_text("请确认交期。")
+        sug.update(status="done", source="deepseek", error=None, items=["请补充批次和交期。"])
+        supplier.update(status="quoted", status_cn="已报价", valid=True,
+                        quote={"unit_price": 8, "tax_included": False, "currency": "CNY"})
+        page.clock.fast_forward(8100)
+        expect(panel).to_contain_text("请补充批次和交期。")
+        expect(page.locator("#suggestionTitle")).to_have_text("DeepSeek 回复建议")
+        expect(page.locator("#view")).to_contain_text("已报价")
+        expect(page.locator("#view")).to_contain_text("8 CNY · 未税")
+        expect(draft).to_have_value("我还在编辑")
+        expect(draft).to_be_focused()
+        page.locator("[data-suggestion='0']").click()
+        expect(draft).to_have_value("请补充批次和交期。")
+        # 网络延迟时关闭再打开同一个会话，先前的请求不能覆盖新建议或草稿。
+        delayed = []
+        path = "**/api/suppliers/51/conversation"
+        page.route(path, lambda route: delayed.append(route), times=1)
+        with page.expect_request(path):
+            page.clock.fast_forward(4100)
+        page.locator("#closeConversation").click()
+        page.locator("[data-conversation]").click()
+        expect(panel).to_contain_text("请补充批次和交期。")
+        with page.expect_response(path):
+            delayed[0].fulfill(json={**conversation, "suggestions": {"status": "done", "items": ["过期建议"]}})
+        page.wait_for_function("!activeConversation.loading")
+        expect(panel).not_to_contain_text("过期建议")
+        expect(draft).to_have_value("请补充批次和交期。")
+        assert not errors and not writes, (errors, writes)
+    finally:
+        page.close()
+
+
 def main():
     output = runtime.DATA_DIR / "qa" / "20261119-runtime-incidents"
     output.mkdir(parents=True, exist_ok=True)
@@ -250,6 +336,7 @@ def main():
                     page.screenshot(path=str(output / "settings.png"), full_page=True)
                     assert not errors, errors
                     verify_selfcheck_status(browser, base, output)
+                    verify_auto_suggestions(browser, base)
                     browser.close()
                 print("UI smoke passed: model grouping/search, reply suggestions, incidents, batch previews, settings, and QQ selfcheck.")
                 print("No real QQ sends or model calls. Screenshots:", output)

@@ -486,15 +486,24 @@ def task_detail(task_id: int):
 def supplier_conversation(sid):
     s = workbench.conversation(sid)
     with db.connect() as c:
+        c.execute("BEGIN")
         messages = [dict(r) for r in c.execute("SELECT direction,content,seen_at,message_time,source_id FROM message WHERE supplier_id=? ORDER BY seen_at,id", (sid,))]
         unassigned = [dict(r) for r in c.execute("SELECT * FROM inbox WHERE chat_name=? AND assigned_to IS NULL ORDER BY id", (s["chat_name"],))]
-    return jsonify(supplier=s, messages=messages, unassigned=unassigned, outbox=workbench.outbox_for(sid), suggestions=workbench.suggestions_for(sid))
+        suggestions = workbench._suggestions_for(c, sid)
+    # 兼容升级前保存了原文却缺失队列项的历史会话。普通轮询不重置任务或触发重复调用。
+    if suggestions.pop("needs_analysis", False):
+        if s["sent_at"] and s["status"] not in ("identity_unverified", "send_uncertain", "sending"):
+            workbench.enqueue_analysis(sid)
+        else:
+            suggestions = {"status": "none", "items": []}
+    return jsonify(supplier=s, messages=messages, unassigned=unassigned, outbox=workbench.outbox_for(sid), suggestions=suggestions)
 
 
 @app.post("/api/suppliers/<int:sid>/suggestions")
 def reply_suggestions(sid):
     workbench.conversation(sid)
-    workbench.enqueue_analysis(sid, refresh=True)
+    # 兼容未刷新的旧工作台，不能打断正在执行的请求，也不能反复重置重试次数。
+    workbench.enqueue_analysis(sid)
     analysis.start()
     return jsonify(ok=True)
 
@@ -819,13 +828,14 @@ def open_browser():
 def deepseek_test():
     from openai import OpenAI
 
+    from inquiry import llm
     from inquiry.settings import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL
     if not DEEPSEEK_API_KEY:
-        return jsonify(error="没有配置 DEEPSEEK_API_KEY（在项目文件夹的 .env 里）"), 400
+        return jsonify(error=llm.ERRORS["key"]), 400
     try:
         models = [m.id for m in OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL, timeout=15).models.list().data]
     except Exception as e:
-        return jsonify(error=f"连接失败：{e}"), 502
+        return jsonify(error=llm.ERRORS[llm.error_kind(e)]), 502
     return jsonify(ok=True, models=models)
 
 
