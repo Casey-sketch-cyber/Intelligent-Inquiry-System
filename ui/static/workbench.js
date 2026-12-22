@@ -1,8 +1,6 @@
 // 型号聚合和会话面板。刷新只更新消息区，保留用户正在输入的草稿。
 const replyDrafts = new Map();
 let activeConversation = null;
-let conversationTimer = null;
-let conversationLoading = false;
 const OUTBOX_TEXT = {
   queued: "等待发送", deferred: "已暂停，尚未发送", sending: "正在发送，请勿重复提交",
   sent: "已发送到 QQ", failed: "未发送，请检查", uncertain: "结果待核实，请查看 QQ，勿重复发送", cancelled: "已取消",
@@ -53,14 +51,32 @@ function bindConversations() {
 }
 
 function closeConversation() {
-  clearInterval(conversationTimer);
+  clearInterval(activeConversation?.timer);
   activeConversation = null;
   $("#conversationOverlay")?.remove();
 }
 
+function suggestionNotice(sug, received) {
+  const retry = Number(sug.retry_in);
+  // 混合版本升级期间，旧工作机可能返回模型接口的原始异常，不能直接展示。
+  const reason = (sug.source || sug.status === "retrying") && sug.error || "DeepSeek 暂时不可用。";
+  if (sug.status === "retrying") {
+    const wait = retry > 0 ? `约 ${Math.ceil(retry)} 秒后` : "稍后";
+    return `${reason} 系统将${wait}自动重试。`;
+  }
+  if (sug.source === "local") return sug.error || "DeepSeek 暂无可用建议，以下为本地参考话术。";
+  if (sug.status === "failed") return `${reason} 原始回复已保存，可手动填写回复。`;
+  if (sug.items.length) return "";
+  if (sug.status === "processing") return "DeepSeek 正在分析供应商回复并生成建议…";
+  if (sug.status === "queued") return "回复已保存，正在排队等待 DeepSeek 分析。";
+  if (sug.status === "done") return "DeepSeek 未返回可用建议，可手动填写回复。";
+  return received ? "回复已保存，暂未收到建议，可手动填写回复。" : "收集到供应商回复后会自动生成建议。";
+}
+
 async function openConversation(sid) {
   closeConversation();
-  activeConversation = sid;
+  const session = { sid, loading: false };
+  activeConversation = session;
   const draft = replyDrafts.get(sid) || { text: "", requestId: crypto.randomUUID(), sending: false };
   replyDrafts.set(sid, draft);
   const overlay = document.createElement("div");
@@ -72,32 +88,25 @@ async function openConversation(sid) {
     <div class="conversation-scroll">
       <div id="conversationMessages"></div>
       <div id="unassignedMessages"></div>
-      <div class="row between mt"><b>DeepSeek 回复建议</b><button class="btn btn-sm" id="refreshSuggestions">生成 / 更新建议</button></div>
-      <div id="replySuggestions" class="suggestions"></div>
+      <div class="row between mt"><b id="suggestionTitle">回复建议</b><span class="small muted">选择后可编辑，确认后才发送</span></div>
+      <div id="replySuggestions" class="suggestions" aria-live="polite"></div>
       <div id="replyOutbox"></div>
     </div>
     <div class="reply-composer"><label for="replyText"><b>回复内容</b><span class="small muted"> · 选择建议可编辑，也可直接输入</span></label>
       <textarea class="input mt" id="replyText" maxlength="2000" placeholder="输入给这家供应商的回复…">${esc(draft.text)}</textarea>
       <div class="row between mt"><span class="small muted">仅发送回复正文，不自动添加型号；收件人为上方绑定的 QQ 会话</span>
-        <button class="btn btn-primary" id="sendReply">发送到 QQ</button></div><div class="small" id="replyNotice"></div></div>
+        <button class="btn btn-primary" id="sendReply" disabled>发送到 QQ</button></div><div class="small" id="replyNotice"></div></div>
     </section>`;
   document.body.appendChild(overlay);
   $("#closeConversation").onclick = closeConversation;
   overlay.addEventListener("click", e => { if (e.target === overlay) closeConversation(); });
+  $("#replyText").disabled = draft.sending;
   $("#replyText").oninput = e => {
     draft.text = e.target.value;
     if (!draft.sending) draft.requestId = crypto.randomUUID();
   };
-  $("#refreshSuggestions").onclick = async () => {
-    try {
-      await api(`/api/suppliers/${sid}/suggestions`, { json: {} });
-      draft.rejectedDigest = null;
-      await refreshConversation();
-    }
-    catch (e) { toast(e.message, "bad"); }
-  };
   $("#sendReply").onclick = async () => {
-    if (draft.sending || draft.rejecting) return;
+    if (session !== activeConversation || draft.sending || draft.rejecting) return;
     const text = $("#replyText").value.trim();
     if (!text) { toast("请先填写回复", "bad"); return; }
     draft.sending = true;
@@ -110,41 +119,54 @@ async function openConversation(sid) {
       draft.text = "";
       draft.suggestion = null;
       draft.requestId = crypto.randomUUID();
-      if (activeConversation === sid) $("#replyText").value = "";
+      if (activeConversation?.sid === sid) $("#replyText").value = "";
       toast(OUTBOX_TEXT[item.status] || "已加入发送队列");
     } catch (e) {
       // 网络响应丢失时复用同一 requestId，服务器不会重复发送。
       toast(e.message, "bad");
     } finally {
       draft.sending = false;
-      if (activeConversation === sid) { $("#replyText").disabled = false; await refreshConversation(); }
+      if (activeConversation?.sid === sid) { $("#replyText").disabled = false; await refreshConversation(); }
     }
   };
+  // 定时器属于本次打开的面板，慢请求返回时不能重启旧面板的轮询。
+  session.timer = setInterval(() => { if (!session.loading) refreshConversation(); }, 4000);
   await refreshConversation();
-  conversationTimer = setInterval(refreshConversation, 4000);
 }
 
 async function refreshConversation() {
-  const sid = activeConversation;
-  if (!sid || conversationLoading) return;
-  conversationLoading = true;
+  const session = activeConversation;
+  if (!session) return;
+  if (session.loading) {
+    // 用户操作恰逢轮询，操作前的结果不能用于恢复发送按钮。
+    session.pending = true;
+    return;
+  }
+  const { sid } = session;
+  session.loading = true;
   try {
     const d = await api(`/api/suppliers/${sid}/conversation`);
-    if (sid !== activeConversation) return;
+    if (session !== activeConversation || session.pending) return;
     $("#conversationTitle").textContent = `${d.supplier.company} · ${d.supplier.part_no}`;
     $("#conversationBinding").textContent = `QQ 会话：${d.supplier.chat_name || "尚未绑定"} · 需求 ${fmtQty(d.supplier.qty)} pcs`;
     $("#conversationMessages").innerHTML = d.messages.length ? d.messages.map(m =>
       `<div class="chat-bubble ${m.direction === "out" ? "mine" : ""}"><div class="small muted">${m.direction === "out" ? "我方" : "供应商"} · ${esc(m.message_time || fmtTime(m.seen_at))}</div><div>${esc(m.content)}</div></div>`).join("") : empty("暂无已保存的聊天记录", "chat");
     $("#unassignedMessages").innerHTML = d.unassigned.length ? `<div class="notice mt"><div><b>待确认归属的回复</b><p>此 QQ 会话涉及多个型号，确认后再关联。</p>
       ${d.unassigned.map(m => `<div class="unassigned"><p>${esc(m.content)}</p><button class="btn btn-sm" data-assign="${m.id}">关联到 ${esc(d.supplier.part_no)}</button></div>`).join("")}</div></div>` : "";
-    const sug = d.suggestions;
+    const sug = d.suggestions || { status: "none", items: [] };
     const draft = replyDrafts.get(sid);
     const rejected = sug.digest && draft.rejectedDigest === sug.digest;
-    $("#replySuggestions").innerHTML = rejected ? `<div class="small muted">本轮建议已标记为不采用</div>`
-      : sug.items.length ? sug.items.map((text, i) =>
+    $("#suggestionTitle").textContent = sug.source === "local" ? "本地参考话术" : "DeepSeek 回复建议";
+    const notice = suggestionNotice(sug, d.messages.some(m => m.direction === "in"));
+    const suggestions = rejected ? `<div class="small muted">本轮建议已标记为不采用</div>`
+      : (notice ? `<div class="small text2">${esc(notice)}</div>` : "")
+        + sug.items.map((text, i) =>
         `<button class="suggestion" data-suggestion="${i}"><span class="small muted">建议 ${i + 1}</span><span>${esc(text)}</span></button>`).join("")
-        + (sug.digest ? `<div><button class="btn btn-sm" id="rejectSuggestions" ${draft.sending || draft.rejecting ? "disabled" : ""}>不采用建议</button></div>` : "")
-      : `<div class="small muted">${sug.status === "queued" ? "DeepSeek 正在生成，原始回复已保存…" : sug.status === "failed" ? "建议生成失败，可重试或直接手动回复。" : "收到回复后自动生成；历史回复可点击上方按钮生成。"}</div>`;
+        + (sug.items.length && sug.digest ? `<div><button class="btn btn-sm" id="rejectSuggestions">不采用建议</button></div>` : "");
+    if (suggestions !== session.suggestions) {
+      $("#replySuggestions").innerHTML = suggestions;
+      session.suggestions = suggestions;
+    }
     $("#replyOutbox").innerHTML = d.outbox.length ? `<div class="mt"><b>发送记录</b>${d.outbox.map(m =>
       `<div class="outbox-item"><div>${esc(m.content)}</div><div class="row wrap small"><b>${esc(OUTBOX_TEXT[m.status] || m.status)}</b><span class="muted">${fmtTime(m.updated_at)}</span>
       ${m.status === "deferred" ? `<button class="btn btn-sm" data-retry="${m.id}">继续发送</button>` : ""}
@@ -154,8 +176,9 @@ async function refreshConversation() {
     $("#sendReply").disabled = !d.supplier.sent_at || !d.supplier.qq_uin || blocked || draft.sending || draft.rejecting;
     $("#replyNotice").textContent = blocked ? "请先处理上方待发送或待核实记录。" : "";
     const rejectButton = $("#rejectSuggestions");
+    if (rejectButton) rejectButton.disabled = draft.sending || draft.rejecting;
     if (rejectButton) rejectButton.onclick = async () => {
-      if (draft.sending || draft.rejecting) return;
+      if (session !== activeConversation || draft.sending || draft.rejecting) return;
       draft.rejecting = true;
       rejectButton.disabled = true;
       $("#sendReply").disabled = true;
@@ -165,7 +188,7 @@ async function refreshConversation() {
         if (draft.suggestion?.digest === sug.digest) {
           if (draft.text === draft.suggestionText) {
             draft.text = "";
-            if (activeConversation === sid) $("#replyText").value = "";
+            if (activeConversation?.sid === sid) $("#replyText").value = "";
           }
           draft.suggestion = null;
           draft.requestId = crypto.randomUUID();
@@ -174,11 +197,11 @@ async function refreshConversation() {
         toast(e.message, "bad");
       } finally {
         draft.rejecting = false;
-        if (activeConversation === sid) await refreshConversation();
+        if (activeConversation?.sid === sid) await refreshConversation();
       }
     };
     document.querySelectorAll("[data-suggestion]").forEach(b => b.onclick = () => {
-      if (draft.sending || draft.rejecting) return;
+      if (session !== activeConversation || draft.sending || draft.rejecting) return;
       const index = +b.dataset.suggestion;
       draft.text = sug.items[index];
       draft.suggestion = sug.digest ? { digest: sug.digest, index } : null;
@@ -197,8 +220,14 @@ async function refreshConversation() {
         } catch (e) { toast(e.message, "bad"); b.disabled = false; }
       });
     }
-  } catch (e) { if (sid === activeConversation) toast(e.message, "bad"); }
-  finally { conversationLoading = false; }
+  } catch (e) { if (session === activeConversation) toast(e.message, "bad"); }
+  finally {
+    session.loading = false;
+    if (session === activeConversation && session.pending) {
+      session.pending = false;
+      await refreshConversation();
+    }
+  }
 }
 
 window.addEventListener("keydown", e => { if (e.key === "Escape") closeConversation(); });

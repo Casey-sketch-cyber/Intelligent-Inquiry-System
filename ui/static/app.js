@@ -490,12 +490,30 @@ function searchCacheSummary(task) {
     : "";
 }
 
+function supplierStatus(s) {
+  if (s.status !== "parse_pending") return chip(s.status_cn, SUP_CHIP[s.status] ?? "");
+  const state = s.suggestions?.status;
+  const labels = { queued: "等待分析", processing: "分析中", retrying: "等待自动重试", failed: "分析失败" };
+  return chip(labels[state] ? `回复已保存·${labels[state]}` : s.status_cn, state === "failed" ? "red" : "amber");
+}
+
+let detailRequest = null;
 async function renderTaskDetail(id, quiet = false, model = null) {
+  if (quiet && detailRequest?.id === id) return;
+  const request = { id };
+  detailRequest = request;
   const view = $("#view");
   if (!quiet) { view.dataset.page = `task-${id}`; view.innerHTML = empty("正在加载…", "clock"); }
   let d;
-  try { d = await api(model !== null ? `/api/models/detail?part=${encodeURIComponent(model)}&dry=${S.showDry ? 1 : 0}` : `/api/tasks/${id}`); } catch (e) { view.innerHTML = empty(e.message, "alert"); return; }
-  if (view.dataset.page !== `task-${id}`) return;
+  try {
+    d = await api(model !== null ? `/api/models/detail?part=${encodeURIComponent(model)}&dry=${S.showDry ? 1 : 0}` : `/api/tasks/${id}`);
+    if (request !== detailRequest || view.dataset.page !== `task-${id}`) return;
+  } catch (e) {
+    if (!quiet && request === detailRequest && view.dataset.page === `task-${id}`) view.innerHTML = empty(e.message, "alert");
+    return;
+  } finally {
+    if (request === detailRequest) detailRequest = null;
+  }
   const t = d.task, sups = d.suppliers;
   const history = d.history || [];
   const cacheSummary = searchCacheSummary(t);
@@ -547,7 +565,7 @@ async function renderTaskDetail(id, quiet = false, model = null) {
         <thead><tr><th>供应商</th><th>状态</th><th>网站库存 / 批号</th><th>回复</th><th>发送</th><th>回复时间</th></tr></thead>
         <tbody>${sups.map((s) => `<tr>
           <td><b>${esc(s.company)}</b><div class="small muted">${esc(s.chat_name || "—")}</div>${conversationButton(s)}</td>
-          <td>${chip(s.status_cn, SUP_CHIP[s.status] ?? "")}${s.quote && s.quote.question ? `<div class="small" style="color:var(--amber);margin-top:4px">对方问：${esc(s.quote.question)}</div>` : ""}</td>
+          <td>${supplierStatus(s)}${s.quote && s.quote.question ? `<div class="small" style="color:var(--amber);margin-top:4px">对方问：${esc(s.quote.question)}</div>` : ""}</td>
           <td class="small text2 nowrap">${esc(s.site.qty || "—")} · ${esc(s.site.batch || "—")}<div class="muted">${esc(s.site.warehouse || "")}</div></td>
           <td>${s.replies.length ? `<div class="quote-text">${esc(s.replies.join("\n"))}</div>` : `<span class="muted small">—</span>`}${s.error ? `<div class="err" style="margin-top:4px">${esc(s.error)}</div>` : ""}${s.read_error ? `<div class="err" style="margin-top:4px">待补收：${esc(s.read_error)}</div>` : ""}</td>
           <td class="small text2 nowrap">${fmtTime(s.sent_at)}</td><td class="small text2 nowrap">${fmtTime(s.last_reply_at)}</td></tr>`).join("")}</tbody></table></div>`
@@ -857,7 +875,8 @@ setInterval(refreshOverview, 3000);
 setInterval(() => { if ($("#view").dataset.page === "log") pollLog(); }, 1500);
 setInterval(() => {
   const m = (location.hash || "").match(/^#\/tasks\/(\d+)$/);
-  if (document.querySelector("#conversationOverlay") || document.activeElement?.matches("textarea,input")) return;
+  // 会话位于 #view 外，更新详情中的报价和状态不会重建回复输入框。
+  if (document.activeElement?.matches("#view textarea,#view input")) return;
   const modelMatch = (location.hash || "").match(/^#\/models\/(.+)$/);
   if (modelMatch) { const part = decodeURIComponent(modelMatch[1]); renderTaskDetail("model:" + part, true, part); }
   else if (m) renderTaskDetail(+m[1], true);
