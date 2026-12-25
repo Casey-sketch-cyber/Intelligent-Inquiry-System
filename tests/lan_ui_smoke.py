@@ -177,6 +177,104 @@ def verify_website_webhook_settings(page):
     assert writes == [fake_url, ""]
 
 
+def verify_worker_login(page, url, local, dispatch, output):
+    """模拟收集完成、暂停、打开专用 Edge 和恢复执行。只调用本机测试服务。"""
+    local.update(manual=False, manual_ready=False, running=False, allow_send=True,
+                 collection={"phase": "done", "text": "本轮收集完成 10/10"})
+    page.set_viewport_size({"width": 1366, "height": 768})
+    page.goto(url + "/")
+    status, hint = page.locator("#status"), page.locator("#loginHint")
+    login, pause, resume = page.locator("#browser"), page.locator("#pause"), page.locator("#resume")
+    feedback = page.locator("#feedback")
+    expect(status).to_contain_text("本轮收集完成 10/10")
+    expect(hint).to_contain_text("先点「暂停自动操作」")
+    expect(pause).to_be_enabled()
+    expect(resume).to_be_disabled()
+    expect(login).to_be_disabled()
+    expect(login).to_have_css("cursor", "not-allowed")
+    login.click(force=True)
+    dispatch.assert_not_called()
+    page.screenshot(path=str(output / "worker-auto.png"), full_page=True)
+
+    # 点击暂停只提交暂停。即使直接请求登录，后端也必须在停止中返回 409。
+    def operate(method, path, body, content_type):
+        if path == "/api/worker/pause":
+            local.update(manual=True, running=True, stopping=True)
+        elif path == "/api/worker/resume":
+            local.update(manual=False, manual_ready=False)
+        else:
+            assert path == "/api/browser/open"
+        return 200, {"Content-Type": "application/json"}, b'{"ok":true}'
+
+    dispatch.side_effect = operate
+    pause.click()
+    expect(status).to_contain_text("正在停止")
+    expect(hint).to_contain_text("正在停止")
+    expect(login).to_be_disabled()
+    expect(resume).to_be_disabled()
+    assert page.request.post(url + "/api/browser", headers={"Origin": url}).status == 409
+    dispatch.assert_called_once_with("POST", "/api/worker/pause", b"", "")
+    local.update(manual_ready=True, running=False, stopping=False)
+    page.evaluate("refresh()")
+    expect(status).to_contain_text("已暂停")
+    expect(login).to_be_enabled()
+    expect(pause).to_be_disabled()
+    assert dispatch.call_count == 1
+
+    # 未收到响应前连点不能打开多个标签，也不能抢先恢复。
+    opened = []
+    page.route("**/api/browser", lambda route: opened.append(route))
+    login.click()
+    expect(feedback).to_contain_text("正在打开")
+    page.evaluate("refresh()")
+    expect(login).to_be_disabled()
+    expect(resume).to_be_disabled()
+    login.evaluate("button => button.click()")
+    assert len(opened) == 1
+    opened.pop().fulfill(status=500, content_type="text/html", body="<p>private-test</p>")
+    expect(feedback).to_contain_text("未确认登录页已打开")
+    expect(feedback).not_to_contain_text("private-test")
+    expect(login).to_be_enabled()
+    page.unroute("**/api/browser")
+
+    # 工作机服务暂时断开时应收回过期的登录许可。恢复连接不应重放请求。
+    page.route("**/api/status", lambda route: route.fulfill(status=503))
+    page.evaluate("refresh()")
+    expect(login).to_be_disabled()
+    expect(hint).to_contain_text("检查工作机服务")
+    page.unroute("**/api/status")
+    page.evaluate("refresh()")
+    expect(login).to_be_enabled()
+    assert dispatch.call_count == 1
+    # 页面仍显示已暂停，办公机刚刚恢复了执行。后端的拒绝原因应显示在按钮旁。
+    local.update(manual=False, manual_ready=False)
+    login.click()
+    expect(feedback).to_contain_text("请先暂停自动操作")
+    expect(login).to_be_disabled()
+    assert dispatch.call_count == 1
+
+    local.update(manual=True, manual_ready=True)
+    page.evaluate("refresh()")
+    login.click()
+    expect(feedback).to_contain_text("Alt+Tab")
+    dispatch.assert_called_with("POST", "/api/browser/open", b"", "")
+    expect(resume).to_be_enabled()
+    assert dispatch.call_count == 2
+    page.screenshot(path=str(output / "worker-panel.png"), full_page=True)
+    resume.click()
+    expect(status).to_contain_text("自动执行已开启")
+    expect(login).to_be_disabled()
+    expect(pause).to_be_enabled()
+    dispatch.assert_called_with("POST", "/api/worker/resume", b"", "")
+    assert dispatch.call_count == 3
+    local.update(manual=True, manual_ready=False, trial_running=True, running=True)
+    page.evaluate("refresh()")
+    expect(status).to_contain_text("授权真实测试进行中")
+    expect(pause).to_be_enabled()
+    expect(login).to_be_disabled()
+    expect(resume).to_be_disabled()
+
+
 def main():
     output = runtime.DATA_DIR / "qa/lan-ui"
     output.mkdir(parents=True, exist_ok=True)
@@ -414,28 +512,14 @@ def main():
                     verify_manual_website_panel(page, connection, image_fixture)
                     verify_website_webhook_settings(page)
 
-                    # 工作机页面使用真实本机 Flask 路由；浏览器打开动作被模拟，不接触 QQ。
-                    page.goto(f"http://127.0.0.1:{servers[1].port}/")
-                    expect(page.locator("#status")).to_contain_text("已暂停")
-                    page.locator("#browser").click()
-                    expect(page.locator("#feedback")).to_contain_text("已在本工作机打开")
-                    dispatch.assert_called_once_with("POST", "/api/browser/open", b"", "")
-                    page.screenshot(path=str(output / "worker-panel.png"), full_page=True)
-                    local.update(manual_ready=False)
-                    page.evaluate("refresh()")
-                    expect(page.locator("#status")).to_contain_text("正在停止")
-                    expect(page.locator("#browser")).to_be_disabled()
-                    # UI 外直接提交也必须等任务释放，不会启动浏览器。
-                    reply = page.request.post(f"http://127.0.0.1:{servers[1].port}/api/browser",
-                        headers={"Origin": f"http://127.0.0.1:{servers[1].port}"})
-                    assert reply.status == 409
-                    assert dispatch.call_count == 1
+                    verify_worker_login(page, f"http://127.0.0.1:{servers[1].port}", local, dispatch, output)
                     assert not errors, errors
                     b.close()
                 (output / "ui-result.json").write_text(json.dumps({
                     "passed": True,
                     "checks": ["未配对/无效文件", "导入连接", "工作台只读展示", "暂停/恢复单次提交",
-                               "停止中禁止人工登录", "断线保留页面/草稿且禁止操作", "恢复不重载/重放请求",
+                               "收集完成后提示暂停", "停止中禁止人工登录", "登录失败、断线和防连点",
+                               "断线保留页面/草稿且禁止操作", "恢复不重载/重放请求",
                                "已配对离线不显示安装引导", "慢检查不重叠/错误详情", "工作机本地登录入口",
                                "登录/验证码提醒和截图", "设备提醒去重", "断线/人工处理完成后清除提醒",
                                "群提醒地址不回显，保存和移除", "手动处理的画面锁定、坐标、键盘与重试边界"],
